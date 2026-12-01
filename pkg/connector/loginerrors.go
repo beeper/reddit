@@ -13,14 +13,16 @@ import (
 
 var (
 	ErrLoginMissingCredentials = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.MISSING_CREDENTIALS",
-		Err:        "Username and password are required.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.REDDIT.MISSING_CREDENTIALS",
+		Err:            "Username and password are required.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginMissingOTP = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.MISSING_OTP",
-		Err:        "Enter the 6-digit code from your authenticator app.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.REDDIT.MISSING_OTP",
+		Err:            "Enter the 6-digit code from your authenticator app.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginVerificationFailed = bridgev2.RespError{
 		ErrCode:    "FI.MAU.REDDIT.VERIFICATION_FAILED",
@@ -28,24 +30,28 @@ var (
 		StatusCode: http.StatusBadRequest,
 	}
 	ErrLoginInvalidCredentials = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.INVALID_CREDENTIALS",
-		Err:        "Reddit rejected that username or password. Please check them and try again.",
-		StatusCode: http.StatusUnauthorized,
+		ErrCode:        "FI.MAU.REDDIT.INVALID_CREDENTIALS",
+		Err:            "Reddit rejected that username or password. Please check them and try again.",
+		StatusCode:     http.StatusUnauthorized,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginInvalidOTP = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.INVALID_OTP",
-		Err:        "That two-factor code wasn't accepted. Please try again.",
-		StatusCode: http.StatusUnauthorized,
+		ErrCode:        "FI.MAU.REDDIT.INVALID_OTP",
+		Err:            "That two-factor code wasn't accepted. Please try again.",
+		StatusCode:     http.StatusUnauthorized,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginSSORequired = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.SSO_REQUIRED",
-		Err:        "This Reddit account signs in with Google or Apple, which this bridge can't use. Set a Reddit password on reddit.com, then try again.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.REDDIT.SSO_REQUIRED",
+		Err:            "This Reddit account signs in with Google or Apple, which this bridge can't use. Set a Reddit password on reddit.com, then try again.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUnsupported,
 	}
 	ErrLoginVerificationBlocked = bridgev2.RespError{
-		ErrCode:    "FI.MAU.REDDIT.VERIFICATION_BLOCKED",
-		Err:        "Reddit blocked the sign-in with a verification check. Please wait a few minutes and try again.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.REDDIT.VERIFICATION_BLOCKED",
+		Err:            "Reddit blocked the sign-in with a verification check. Please wait a few minutes and try again.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
 	ErrLoginRejected = bridgev2.RespError{
 		ErrCode:    "FI.MAU.REDDIT.LOGIN_REJECTED",
@@ -70,6 +76,9 @@ func wrapRedditLoginError(err error) error {
 		mapped = ErrLoginVerificationBlocked
 	case errors.As(err, &statusErr):
 		mapped = ErrLoginRejected.WithMessage("Reddit rejected the %s request (HTTP %d).", statusErr.Operation, statusErr.StatusCode)
+		if statusErr.StatusCode == http.StatusTooManyRequests {
+			mapped = mapped.WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
+		}
 	default:
 		mapped = ErrLoginUnknown
 	}

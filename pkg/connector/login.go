@@ -137,7 +137,7 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		}
 		return p.buildCaptchaStep(p.session.CaptchaRequest(redditchat.CaptchaStepOTP)), nil
 	default:
-		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Reddit login is not waiting for input.").WithStatus(http.StatusBadRequest))
+		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Reddit login is not waiting for input.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindInternal)
 	}
 }
 
@@ -148,7 +148,7 @@ func (p *PasswordLogin) SubmitCookies(ctx context.Context, cookies map[string]st
 		return nil, err
 	}
 	if p.step != StepIDCaptchaPassword && p.step != StepIDCaptchaOTP {
-		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Reddit login is not waiting for verification.").WithStatus(http.StatusBadRequest))
+		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Reddit login is not waiting for verification.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindInternal)
 	}
 	captcha := redditchat.CaptchaResult{
 		Token:         strings.TrimSpace(cookies[FieldRecaptchaToken]),
