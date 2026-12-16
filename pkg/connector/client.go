@@ -157,6 +157,24 @@ func (r *RedditClient) LogoutRemote(ctx context.Context) {
 func (r *RedditClient) saveMeta(ctx context.Context) error {
 	r.saveMu.Lock()
 	defer r.saveMu.Unlock()
+	return r.saveMetaLocked(ctx)
+}
+
+// updateMeta applies mutate to r.meta and saves it under saveMu, which guards
+// every write to r.meta against concurrent marshaling in Save. If saving fails,
+// rollback runs before the lock is released.
+func (r *RedditClient) updateMeta(ctx context.Context, mutate, rollback func()) error {
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	mutate()
+	if err := r.saveMetaLocked(ctx); err != nil {
+		rollback()
+		return err
+	}
+	return nil
+}
+
+func (r *RedditClient) saveMetaLocked(ctx context.Context) error {
 	if err := r.userLogin.Save(ctx); err != nil {
 		zerolog.Ctx(ctx).Error().Err(err).Msg("Failed to save user login metadata")
 		return err
@@ -193,9 +211,11 @@ func (r *RedditClient) refreshChatToken(ctx context.Context) error {
 		return fmt.Errorf("serialize refreshed Reddit session: %w", err)
 	}
 	previousCreds, previousExpiry, previousCookies := r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON
-	r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON = creds, token.Expires, cookies
-	if err = r.saveMeta(ctx); err != nil {
+	if err = r.updateMeta(ctx, func() {
+		r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON = creds, token.Expires, cookies
+	}, func() {
 		r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON = previousCreds, previousExpiry, previousCookies
+	}); err != nil {
 		return fmt.Errorf("save refreshed Reddit session: %w", err)
 	}
 	r.clientMu.Lock()

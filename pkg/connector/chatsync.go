@@ -100,9 +100,11 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		// All framework event calls have returned. Advance the native token;
 		// event delivery and crash safety belong to bridgev2 and its runtime.
 		previousCursor, previousVersion := r.meta.NextBatch, r.meta.RoomStateVersion
-		r.meta.NextBatch, r.meta.RoomStateVersion = resp.NextBatch, 4
-		if err = r.saveMeta(ctx); err != nil {
+		if err = r.updateMeta(ctx, func() {
+			r.meta.NextBatch, r.meta.RoomStateVersion = resp.NextBatch, 4
+		}, func() {
 			r.meta.NextBatch, r.meta.RoomStateVersion = previousCursor, previousVersion
+		}); err != nil {
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
@@ -197,15 +199,19 @@ func (r *RedditClient) applyHiddenChatData(ctx context.Context, resp *redditchat
 					continue
 				}
 				if hidden {
+					r.saveMu.Lock()
 					if r.meta.HiddenRooms == nil {
 						r.meta.HiddenRooms = make(map[id.RoomID]bool)
 					}
 					r.meta.HiddenRooms[roomID] = true
+					r.saveMu.Unlock()
 					if err = r.handleLeftRoom(ctx, roomID); err != nil {
 						return nil, err
 					}
 				} else {
+					r.saveMu.Lock()
 					delete(r.meta.HiddenRooms, roomID)
+					r.saveMu.Unlock()
 					if resp.Rooms.Join[roomID] == nil && resp.Rooms.Invite[roomID] == nil {
 						unhidden = append(unhidden, roomID)
 					}
