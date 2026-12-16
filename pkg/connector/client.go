@@ -152,14 +152,6 @@ func (r *RedditClient) LogoutRemote(ctx context.Context) {
 	}
 }
 
-// saveMeta persists the UserLoginMetadata. Callers should mutate r.meta first,
-// then call this method. Concurrent callers are serialized.
-func (r *RedditClient) saveMeta(ctx context.Context) error {
-	r.saveMu.Lock()
-	defer r.saveMu.Unlock()
-	return r.saveMetaLocked(ctx)
-}
-
 // updateMeta applies mutate to r.meta and saves it under saveMu, which guards
 // every write to r.meta against concurrent marshaling in Save. If saving fails,
 // rollback runs before the lock is released.
