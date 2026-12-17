@@ -7,10 +7,8 @@ import (
 	"github.com/imroc/req/v3"
 )
 
-func NewTransport() http.RoundTripper {
-	return req.C().ImpersonateChrome().DisableHTTP3().GetTransport()
-}
+var ChromeTransport http.RoundTripper = req.C().ImpersonateChrome().DisableHTTP3().GetTransport()
 
 func NewHTTPClient(jar http.CookieJar, timeout time.Duration) *http.Client {
-	return &http.Client{Jar: jar, Timeout: timeout, Transport: NewTransport()}
+	return &http.Client{Jar: jar, Timeout: timeout, Transport: ChromeTransport}
 }
