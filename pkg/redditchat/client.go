@@ -122,6 +122,7 @@ func New(creds Credentials) (*Client, error) {
 		return nil, err
 	}
 	mx.DeviceID = id.DeviceID(creds.DeviceID)
+	mx.Client = NewHTTPClient(nil, 180*time.Second)
 	mx.UserAgent = "reddit-chat-go/0.1"
 	return &Client{Matrix: mx}, nil
 }

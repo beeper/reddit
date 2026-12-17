@@ -9,6 +9,8 @@ import (
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+
+	"github.com/beeper/reddit/pkg/redditchat"
 )
 
 const (
@@ -16,7 +18,7 @@ const (
 	avatarRetryDelay  = 5 * time.Minute
 )
 
-var avatarHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var avatarHTTPClient = redditchat.NewHTTPClient(nil, 30*time.Second)
 
 // Reddit's chat Matrix server returns no avatars, so they come from the web
 // session. A missing icon is cached as empty so it isn't requested on every
