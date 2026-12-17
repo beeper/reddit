@@ -104,7 +104,7 @@ func NewRedditSession(httpClient *http.Client, baseURL, userAgent string) (*Redd
 		if err != nil {
 			return nil, err
 		}
-		httpClient = &http.Client{Jar: jar, Timeout: 30 * time.Second}
+		httpClient = NewHTTPClient(jar, 30*time.Second)
 	}
 	if httpClient.Jar == nil {
 		jar, err := cookiejar.New(nil)
