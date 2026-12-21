@@ -241,7 +241,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 			return err
 		}
 	}
-	if len(unhidden) > 0 {
+	if incremental && len(unhidden) > 0 {
 		state, err := r.fetchRoomSnapshots(ctx, snapshots, unhidden)
 		if err != nil {
 			return err
