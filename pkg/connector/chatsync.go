@@ -21,11 +21,13 @@ import (
 	"github.com/beeper/reddit/pkg/redditchat"
 )
 
-const syncRateLimitGrace = time.Minute
-
-const maxSyncRetryDelay = 5 * time.Minute
-
-const maxRejectedRefreshes = 5
+const (
+	syncRateLimitGrace     = time.Minute
+	maxSyncRetryDelay      = 5 * time.Minute
+	maxRejectedRefreshes   = 6
+	blockSyncInterval      = time.Hour
+	blockSyncRetryInterval = 15 * time.Minute
+)
 
 func syncRetryDelay(minDelay time.Duration, failures int) time.Duration {
 	delay := min(minDelay<<min(failures, 10), maxSyncRetryDelay)
@@ -46,6 +48,12 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		close(done)
 		r.syncMu.Unlock()
 	}()
+	if !r.IsLoggedIn() {
+		if ended := r.sessionEnded(); ended != nil {
+			r.userLogin.BridgeState.Send(*ended)
+		}
+		return
+	}
 	log := zerolog.Ctx(ctx)
 
 	timeoutMS := r.main.Config.PollTimeoutMS()
@@ -67,16 +75,12 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if r.session != nil && time.Now().After(nextBlockSync) {
-			if err := r.syncBlockedUsers(ctx); err != nil && ctx.Err() == nil {
-				log.Warn().Err(err).Msg("Failed to synchronize Reddit block list")
-			}
-			nextBlockSync = time.Now().Add(time.Minute)
-		}
+		r.saveMu.Lock()
 		since := r.meta.NextBatch
 		if r.meta.RoomStateVersion < 4 {
 			since = ""
 		}
+		r.saveMu.Unlock()
 		resp, err := r.remote().Sync(ctx, since, timeoutMS)
 		// Reddit sheds sync load with short 429 bursts while the session stays
 		// healthy, so only a sustained run of them counts as a disconnect.
@@ -102,23 +106,28 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 			}
 			// An expired chat token may still have a renewable Reddit session.
 			if isUnauthorized(err) {
-				log.Debug().Err(err).
-					Bool("after_refresh", refreshed).
-					Int("rejected_refreshes", rejectedRefreshes).
-					Msg("Reddit chat server rejected the chat token, refreshing")
-				refreshErr := r.refreshChatToken(ctx)
-				if refreshErr == nil && !refreshed {
-					refreshed = true
-					continue
-				}
-				if ctx.Err() != nil {
-					return
-				}
-				if refreshErr == nil {
+				var refreshErr error
+				if !refreshed {
+					log.Debug().Err(err).
+						Int("rejected_refreshes", rejectedRefreshes).
+						Msg("Reddit chat server rejected the chat token, refreshing")
+					refreshErr = r.refreshChatToken(ctx)
+					if refreshErr == nil {
+						refreshed = true
+						continue
+					}
+				} else {
+					refreshed = false
 					rejectedRefreshes++
+					log.Debug().Err(err).
+						Int("rejected_refreshes", rejectedRefreshes).
+						Msg("Reddit chat server rejected the refreshed chat token")
 					if rejectedRefreshes >= maxRejectedRefreshes {
 						refreshErr = errRefreshedTokenRejected
 					}
+				}
+				if ctx.Err() != nil {
+					return
 				}
 				if refreshNeedsLogin(refreshErr) {
 					log.Warn().Err(refreshErr).Msg("Reddit session requires reauthentication")
@@ -126,14 +135,15 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 					if errors.Is(refreshErr, errRefreshAccountMismatch) {
 						message = "Reddit session belongs to a different account. Sign in again with the original account."
 					}
-					r.authRejected.Store(true)
-					r.userLogin.BridgeState.Send(status.BridgeState{
+					state := status.BridgeState{
 						StateEvent: status.StateBadCredentials,
 						Error:      "reddit-token-refresh-failed",
 						Message:    message,
 						Info:       map[string]any{"go_error": refreshErr.Error()},
 						UserAction: status.UserActionRelogin,
-					})
+					}
+					r.saveSessionEnded(ctx, state)
+					r.userLogin.BridgeState.Send(cloneBridgeState(state))
 					return
 				}
 				// Provider outages, edge blocks, rate limits and local save failures
@@ -157,6 +167,26 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		}
 		refreshed, rejectedRefreshes = false, 0
 
+		runBlockSync := func() bool {
+			if r.session == nil || !time.Now().After(nextBlockSync) {
+				return true
+			}
+			if blockErr := r.syncBlockedUsers(ctx); blockErr != nil {
+				if ctx.Err() != nil {
+					return false
+				}
+				log.Warn().Err(blockErr).Msg("Failed to synchronize Reddit block list")
+				nextBlockSync = time.Now().Add(blockSyncRetryInterval)
+			} else {
+				nextBlockSync = time.Now().Add(blockSyncInterval)
+			}
+			return true
+		}
+
+		if since == "" && !runBlockSync() {
+			return
+		}
+
 		err = r.handleSync(ctx, resp, &roomSnapshots{}, since != "")
 		if err != nil {
 			if ctx.Err() != nil {
@@ -176,10 +206,16 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		}
 		// All framework event calls have returned. Advance the native token;
 		// event delivery and crash safety belong to bridgev2 and its runtime.
+		r.saveMu.Lock()
 		previousCursor, previousVersion := r.meta.NextBatch, r.meta.RoomStateVersion
 		r.meta.NextBatch, r.meta.RoomStateVersion = resp.NextBatch, 4
-		if err = r.saveMeta(ctx); err != nil {
+		err = r.userLogin.Save(ctx)
+		if err != nil {
 			r.meta.NextBatch, r.meta.RoomStateVersion = previousCursor, previousVersion
+		}
+		r.saveMu.Unlock()
+		if err != nil {
+			zerolog.Ctx(ctx).Error().Err(err).Msg("Failed to save user login metadata")
 			if !backOff() {
 				return
 			}
@@ -189,6 +225,9 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 		// First successfully processed sync after (re)connect: mark connected.
 		if r.userLogin.BridgeState.GetPrevUnsent().StateEvent != status.StateConnected {
 			r.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		}
+		if since != "" && !runBlockSync() {
+			return
 		}
 
 	}

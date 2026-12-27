@@ -91,6 +91,10 @@ func (s *RedditSession) chatGraphQL(ctx context.Context, operation string, varia
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", s.BaseURL)
 	req.Header.Set("Referer", s.BaseURL+"/chat/")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	resp, body, err := s.do(req)
 	if err != nil {
 		return fmt.Errorf("reddit %s: %w", operation, err)

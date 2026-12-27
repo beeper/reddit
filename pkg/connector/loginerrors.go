@@ -53,6 +53,11 @@ var (
 		StatusCode:     http.StatusForbidden,
 		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
+	ErrLoginClientHTTPFailed = bridgev2.RespError{
+		ErrCode:    "FI.MAU.REDDIT.CLIENT_HTTP_FAILED",
+		Err:        "The request did not complete on this device. Check your internet connection, VPN or content filter and try again.",
+		StatusCode: http.StatusBadRequest,
+	}
 	ErrLoginRejected = bridgev2.RespError{
 		ErrCode:    "FI.MAU.REDDIT.LOGIN_REJECTED",
 		StatusCode: http.StatusBadRequest,
@@ -74,6 +79,8 @@ func wrapRedditLoginError(err error) error {
 		mapped = ErrLoginSSORequired
 	case errors.Is(err, redditchat.ErrBrowserVerificationBlocked):
 		mapped = ErrLoginVerificationBlocked
+	case redditchat.IsClientHTTPError(err):
+		mapped = ErrLoginClientHTTPFailed
 	case errors.As(err, &statusErr):
 		mapped = ErrLoginRejected.WithMessage("Reddit rejected the %s request (HTTP %d).", statusErr.Operation, statusErr.StatusCode)
 		if statusErr.StatusCode == http.StatusTooManyRequests {

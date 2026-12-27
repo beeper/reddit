@@ -2,6 +2,7 @@ package connector
 
 import (
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/beeper/reddit/pkg/redditchat"
@@ -28,10 +29,12 @@ type ReactionMetadata struct {
 type UserLoginMetadata struct {
 	Credentials      redditchat.Credentials `json:"credentials"`
 	CookiesJSON      string                 `json:"cookies_json,omitempty"`
+	ClientVersion    string                 `json:"client_version,omitempty"`
 	ChatTokenExpiry  int64                  `json:"chat_token_expiry,omitempty"`
 	NextBatch        string                 `json:"next_batch,omitempty"`
 	Username         string                 `json:"username,omitempty"`
 	RoomStateVersion int                    `json:"room_state_version,omitempty"`
+	SessionEnded     *status.BridgeState    `json:"session_ended,omitempty"`
 	// Native per-account state outlives a deleted local portal. Persist it with
 	// the sync cursor so unchanged invitations do not resurrect ignored DMs.
 	HiddenRooms map[id.RoomID]bool `json:"hidden_rooms,omitempty"`

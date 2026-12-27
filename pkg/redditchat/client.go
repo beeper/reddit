@@ -107,6 +107,10 @@ func (e *RedditError) Error() string {
 }
 
 func New(creds Credentials) (*Client, error) {
+	return NewWithTransport(creds, nil)
+}
+
+func NewWithTransport(creds Credentials, transport *Transport) (*Client, error) {
 	if creds.AccessToken == "" {
 		return nil, errors.New("reddit chat: missing Matrix access token")
 	}
@@ -121,8 +125,11 @@ func New(creds Credentials) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if transport == nil {
+		transport = NewTransport()
+	}
 	mx.DeviceID = id.DeviceID(creds.DeviceID)
-	mx.Client = NewHTTPClient(nil, 180*time.Second)
+	mx.Client = NewHTTPClient(nil, 180*time.Second, transport.forHomeserver(mx.HomeserverURL.Host))
 	mx.UserAgent = DefaultRedditUserAgent
 	return &Client{Matrix: mx}, nil
 }

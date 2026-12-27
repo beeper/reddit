@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -27,10 +27,13 @@ type RedditClient struct {
 	userLogin *bridgev2.UserLogin
 	userID    networkid.UserID
 
-	rc       *redditchat.Client
-	clientMu sync.RWMutex
-	session  *redditchat.RedditSession
-	meta     *UserLoginMetadata
+	transport      *redditchat.Transport
+	avatarClient   *http.Client
+	reactionClient *http.Client
+	rc             *redditchat.Client
+	clientMu     sync.RWMutex
+	session      *redditchat.RedditSession
+	meta         *UserLoginMetadata
 
 	syncMu     sync.Mutex
 	syncCancel context.CancelFunc
@@ -68,27 +71,35 @@ func NewRedditClient(rc *RedditConnector, login *bridgev2.UserLogin) (*RedditCli
 	if !ok || meta == nil {
 		return nil, fmt.Errorf("unexpected login metadata type %T", login.Metadata)
 	}
-	mxClient, err := redditchat.New(meta.Credentials)
+	transport := redditchat.NewTransportWithSettings(rc.httpClientSettings())
+	mxClient, err := redditchat.NewWithTransport(meta.Credentials, transport)
 	if err != nil {
 		return nil, err
 	}
-	session, err := restoreSession(meta)
+	session, err := restoreSession(meta, transport)
 	if err != nil {
 		// A missing session jar is non-fatal — the user can still chat, they
 		// just can't refresh the chat token without re-login. Log and continue.
 		session = nil
 	}
-	return &RedditClient{
-		main:      rc,
-		userLogin: login,
-		userID:    makeUserID(id.UserID(meta.Credentials.UserID)),
-		rc:        mxClient,
-		session:   session,
-		meta:      meta,
-	}, nil
+	client := &RedditClient{
+		main:           rc,
+		userLogin:      login,
+		userID:         makeUserID(id.UserID(meta.Credentials.UserID)),
+		transport:      transport,
+		avatarClient:   redditchat.NewHTTPClient(nil, 30*time.Second, transport),
+		reactionClient: newReactionHTTPClient(transport),
+		rc:             mxClient,
+		session:        session,
+		meta:           meta,
+	}
+	if meta.SessionEnded != nil {
+		client.authRejected.Store(true)
+	}
+	return client, nil
 }
 
-func restoreSession(meta *UserLoginMetadata) (*redditchat.RedditSession, error) {
+func restoreSession(meta *UserLoginMetadata, transport *redditchat.Transport) (*redditchat.RedditSession, error) {
 	if meta.CookiesJSON == "" {
 		return nil, errors.New("no cookies in metadata")
 	}
@@ -96,25 +107,32 @@ func restoreSession(meta *UserLoginMetadata) (*redditchat.RedditSession, error) 
 	if err := json.Unmarshal([]byte(meta.CookiesJSON), &cookies); err != nil {
 		return nil, err
 	}
-	jar, err := cookiejar.New(nil)
+	jar, err := redditchat.NewCookieJar()
 	if err != nil {
 		return nil, err
 	}
-	httpClient := redditchat.NewHTTPClient(jar, 30*time.Second)
+	httpClient := redditchat.NewHTTPClient(jar, 30*time.Second, transport)
 	session, err := redditchat.NewRedditSession(httpClient, "", "")
 	if err != nil {
 		return nil, err
 	}
+	session.ClientVersion = meta.ClientVersion
 	u, err := url.Parse(session.BaseURL)
 	if err != nil {
 		return nil, err
 	}
-	jar.SetCookies(u, cookies)
+	jar.RestoreCookies(u, cookies)
 	return session, nil
 }
 
 func (r *RedditClient) Connect(ctx context.Context) {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
 	if !r.IsLoggedIn() {
+		if ended := r.sessionEnded(); ended != nil {
+			r.userLogin.BridgeState.Send(*ended)
+			return
+		}
 		r.userLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      "reddit-no-auth",
@@ -122,8 +140,6 @@ func (r *RedditClient) Connect(ctx context.Context) {
 		})
 		return
 	}
-	r.syncMu.Lock()
-	defer r.syncMu.Unlock()
 	if r.syncCancel != nil {
 		return
 	}
@@ -148,6 +164,9 @@ func (r *RedditClient) Disconnect() {
 		case <-time.After(5 * time.Second):
 		}
 	}
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
 }
 
 func (r *RedditClient) IsLoggedIn() bool {
@@ -168,18 +187,42 @@ func (r *RedditClient) LogoutRemote(ctx context.Context) {
 	if _, err := r.remote().Mautrix().Logout(ctx); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to log out of Reddit Matrix homeserver")
 	}
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
 }
 
-// saveMeta persists the UserLoginMetadata. Callers should mutate r.meta first,
-// then call this method. Concurrent callers are serialized.
-func (r *RedditClient) saveMeta(ctx context.Context) error {
+func cloneBridgeState(state status.BridgeState) status.BridgeState {
+	state.Info = maps.Clone(state.Info)
+	return state
+}
+
+func (r *RedditClient) sessionEnded() *status.BridgeState {
 	r.saveMu.Lock()
 	defer r.saveMu.Unlock()
-	if err := r.userLogin.Save(ctx); err != nil {
-		zerolog.Ctx(ctx).Error().Err(err).Msg("Failed to save user login metadata")
-		return err
+	if r.meta == nil || r.meta.SessionEnded == nil {
+		return nil
 	}
-	return nil
+	ended := cloneBridgeState(*r.meta.SessionEnded)
+	return &ended
+}
+
+func (r *RedditClient) saveSessionEnded(ctx context.Context, state status.BridgeState) {
+	stored := cloneBridgeState(state)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	if r.meta != nil {
+		r.meta.SessionEnded = &stored
+	}
+	r.authRejected.Store(true)
+	if r.meta == nil {
+		return
+	}
+	if err := r.userLogin.Save(saveCtx); err != nil {
+		zerolog.Ctx(ctx).Error().Err(err).Msg("Failed to save ended Reddit session state")
+	}
 }
 
 var errRefreshAccountMismatch = errors.New("reddit session belongs to a different account; sign in again with the original account")
@@ -196,14 +239,18 @@ func (r *RedditClient) refreshChatToken(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if creds.UserID != r.meta.Credentials.UserID || makeUserLoginID(id.UserID(creds.UserID)) != r.userLogin.ID {
+	r.saveMu.Lock()
+	expectedUserID := r.meta.Credentials.UserID
+	expectedDeviceID := r.meta.Credentials.DeviceID
+	r.saveMu.Unlock()
+	if creds.UserID != expectedUserID || makeUserLoginID(id.UserID(creds.UserID)) != r.userLogin.ID {
 		return errRefreshAccountMismatch
 	}
 	deviceResolved := creds.DeviceID != ""
 	if !deviceResolved {
-		creds.DeviceID = r.meta.Credentials.DeviceID
+		creds.DeviceID = expectedDeviceID
 	}
-	newClient, err := redditchat.New(creds)
+	newClient, err := redditchat.NewWithTransport(creds, r.transport)
 	if err != nil {
 		return err
 	}
@@ -211,12 +258,17 @@ func (r *RedditClient) refreshChatToken(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("serialize refreshed Reddit session: %w", err)
 	}
+	r.saveMu.Lock()
 	previousCreds, previousExpiry, previousCookies := r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON
 	r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON = creds, token.Expires, cookies
-	if err = r.saveMeta(ctx); err != nil {
+	err = r.userLogin.Save(ctx)
+	if err != nil {
 		r.meta.Credentials, r.meta.ChatTokenExpiry, r.meta.CookiesJSON = previousCreds, previousExpiry, previousCookies
+		r.saveMu.Unlock()
+		zerolog.Ctx(ctx).Error().Err(err).Msg("Failed to save user login metadata")
 		return fmt.Errorf("save refreshed Reddit session: %w", err)
 	}
+	r.saveMu.Unlock()
 	r.clientMu.Lock()
 	r.rc = newClient
 	r.clientMu.Unlock()
