@@ -10,7 +10,6 @@ import (
 	"html"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strings"
@@ -19,7 +18,7 @@ import (
 
 const (
 	DefaultRedditURL       = "https://www.reddit.com"
-	DefaultRedditUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+	DefaultRedditUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
 
 	RedditLoginCaptchaSiteKey = "6LfirrMoAAAAAHZOipvza4kpp_VtTwLNuXVwURNQ"
 	RedditLoginCaptchaAction  = "v1/web/login_with_password"
@@ -77,12 +76,10 @@ func (r CaptchaRequest) EnterpriseExecuteJavaScript() string {
 }
 
 type RedditSession struct {
-	Client    *http.Client
-	BaseURL   string
-	UserAgent string
-	CSRFToken string
-	// ClientVersion is the X-Reddit-Client-Version sniffed from the login
-	// webview. Empty until the first captcha step completes.
+	Client        *http.Client
+	BaseURL       string
+	UserAgent     string
+	CSRFToken     string
 	ClientVersion string
 }
 
@@ -100,14 +97,14 @@ type RedditChatToken struct {
 
 func NewRedditSession(httpClient *http.Client, baseURL, userAgent string) (*RedditSession, error) {
 	if httpClient == nil {
-		jar, err := cookiejar.New(nil)
+		jar, err := NewCookieJar()
 		if err != nil {
 			return nil, err
 		}
-		httpClient = NewHTTPClient(jar, 30*time.Second)
+		httpClient = NewHTTPClient(jar, 30*time.Second, nil)
 	}
 	if httpClient.Jar == nil {
-		jar, err := cookiejar.New(nil)
+		jar, err := NewCookieJar()
 		if err != nil {
 			return nil, err
 		}
@@ -137,6 +134,8 @@ func CredentialsFromRedditSession(ctx context.Context, session *RedditSession) (
 	}
 	if deviceID, err := matrixWhoamiDevice(ctx, session.Client, token.Token); err == nil {
 		creds.DeviceID = deviceID
+	} else if ctx.Err() != nil || IsClientHTTPError(err) {
+		return RedditChatToken{}, Credentials{}, err
 	}
 	return token, creds, nil
 }
@@ -159,6 +158,10 @@ func (s *RedditSession) RefreshChatToken(ctx context.Context) (RedditChatToken, 
 	req.Header.Set("Referer", s.BaseURL+"/chat/")
 	req.Header.Set("X-Original-Referer", s.BaseURL+"/chat/")
 	req.Header.Set("X-Reddit-Client-Version", s.clientVersion())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	var token RedditChatToken
 	if err := s.doJSON(req, &token); err != nil {
 		return RedditChatToken{}, err
@@ -174,6 +177,13 @@ func (s *RedditSession) prepareLogin(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("Accept", chromeDocumentAccept)
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-User", "?1")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Priority", chromeDocumentPriority)
 	resp, body, err := s.do(req)
 	if err != nil {
 		return "", err
@@ -191,7 +201,14 @@ func (s *RedditSession) prepareLogin(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		req.Header.Set("Accept", chromeDocumentAccept)
+		req.Header.Set("Upgrade-Insecure-Requests", "1")
 		req.Header.Set("Referer", s.BaseURL+"/login/")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-User", "?1")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		req.Header.Set("Priority", chromeDocumentPriority)
 		resp, body, err = s.do(req)
 		if err != nil {
 			return "", err
@@ -212,7 +229,9 @@ func (s *RedditSession) prepareLogin(ctx context.Context) (string, error) {
 		return "", errors.New("reddit login: csrf_token not found after login page load")
 	}
 	if renderID := findFirst(text, `serverRenderId="([^"]+)`, `renderId=([a-f0-9-]+)`); renderID != "" {
-		_ = s.updateRecaptcha(ctx, "login", "initial", renderID)
+		if err := s.updateRecaptcha(ctx, "login", "initial", renderID); err != nil && (ctx.Err() != nil || IsClientHTTPError(err)) {
+			return "", err
+		}
 	}
 	return text, nil
 }
@@ -232,6 +251,10 @@ func (s *RedditSession) checkOIDCRequired(ctx context.Context, username string) 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", s.BaseURL)
 	req.Header.Set("Referer", s.BaseURL+"/login/")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	var resp struct {
 		IsSSO bool `json:"is_sso"`
 	}
@@ -315,6 +338,10 @@ func (s *RedditSession) postLoginForm(ctx context.Context, path string, form url
 	req.Header.Set("Referer", s.BaseURL+"/login/")
 	req.Header.Set("X-Original-Referer", s.BaseURL+"/login/")
 	req.Header.Set("X-Reddit-Client-Version", s.clientVersion())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	return s.do(req)
 }
 
@@ -325,6 +352,10 @@ func (s *RedditSession) updateRecaptcha(ctx context.Context, pageType, phase, re
 		return err
 	}
 	req.Header.Set("Referer", s.BaseURL+"/login/")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	resp, body, err := s.do(req)
 	if err != nil {
 		return err
@@ -369,7 +400,7 @@ func (s *RedditSession) do(req *http.Request) (*http.Response, []byte, error) {
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBounded(resp.Body, maxResponseBodyBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -458,12 +489,19 @@ func matrixWhoamiDevice(ctx context.Context, httpClient *http.Client, token stri
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", DefaultRedditUserAgent)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", DefaultRedditURL)
+	req.Header.Set("Referer", DefaultRedditURL+"/")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", chromeFetchPriority)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readResponseBounded(resp.Body, maxResponseBodyBytes)
 	if err != nil {
 		return "", err
 	}

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix"
@@ -49,27 +51,77 @@ func (rc *RedditConnector) CreateLogin(ctx context.Context, user *bridgev2.User,
 		return nil, bridgev2.ErrInvalidLoginFlowID
 	}
 	loginCtx, cancel := context.WithCancel(context.Background())
-	return &PasswordLogin{user: user, ctx: loginCtx, cancel: cancel, step: StepIDEnterCredentials}, nil
+	return &PasswordLogin{main: rc, user: user, ctx: loginCtx, cancel: cancel, step: StepIDEnterCredentials}, nil
 }
 
 // PasswordLogin maps Reddit's password, verification and OTP operations directly
 // onto bridgev2 login steps. No native worker runs between steps.
 type PasswordLogin struct {
+	main                    *RedditConnector
 	user                    *bridgev2.User
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	step                    string
+	httpTransport           bridgev2.FingerprintingRoundTripper
+	localTransportMu        sync.Mutex
+	localTransport          *redditchat.Transport
 	session                 *redditchat.RedditSession
 	username, password, otp string
 }
 
 var (
-	_ bridgev2.LoginProcess          = (*PasswordLogin)(nil)
-	_ bridgev2.LoginProcessUserInput = (*PasswordLogin)(nil)
-	_ bridgev2.LoginProcessCookies   = (*PasswordLogin)(nil)
+	_ bridgev2.LoginProcess             = (*PasswordLogin)(nil)
+	_ bridgev2.LoginProcessWithOverride = (*PasswordLogin)(nil)
+	_ bridgev2.LoginProcessWithParams   = (*PasswordLogin)(nil)
+	_ bridgev2.LoginProcessUserInput    = (*PasswordLogin)(nil)
+	_ bridgev2.LoginProcessCookies      = (*PasswordLogin)(nil)
 )
 
-func (p *PasswordLogin) Cancel() { p.cancel() }
+func (p *PasswordLogin) Cancel() {
+	p.cancel()
+	p.closeLocalTransport()
+}
+
+func (p *PasswordLogin) closeLocalTransport() {
+	p.localTransportMu.Lock()
+	transport := p.localTransport
+	p.localTransport = nil
+	p.localTransportMu.Unlock()
+	if transport != nil {
+		transport.CloseIdleConnections()
+	}
+}
+
+func (p *PasswordLogin) newLoginHTTPClient() (*http.Client, error) {
+	jar, err := redditchat.NewCookieJar()
+	if err != nil {
+		return nil, err
+	}
+	if p.httpTransport != nil {
+		return redditchat.NewHTTPClient(jar, 0, redditchat.WrapTransport(p.httpTransport)), nil
+	}
+	transport := redditchat.NewTransportWithSettings(p.main.httpClientSettings())
+	p.localTransportMu.Lock()
+	prev := p.localTransport
+	p.localTransport = transport
+	p.localTransportMu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
+	return redditchat.NewHTTPClient(jar, 30*time.Second, transport), nil
+}
+
+func (p *PasswordLogin) StartWithOverride(ctx context.Context, override *bridgev2.UserLogin) (*bridgev2.LoginStep, error) {
+	return p.StartWithParams(ctx, bridgev2.LoginStartParams{Override: override})
+}
+
+func (p *PasswordLogin) StartWithParams(ctx context.Context, params bridgev2.LoginStartParams) (*bridgev2.LoginStep, error) {
+	if params.HTTP != nil {
+		params.HTTP.SetFingerprint("chrome")
+		p.httpTransport = params.HTTP
+	}
+	return p.Start(ctx)
+}
 
 // Keep process cancellation effective even if it races with a provisioning
 // worker starting a step. The supplied context also cancels that step's IO.
@@ -121,8 +173,10 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		if p.username == "" || p.password == "" {
 			return nil, ErrLoginMissingCredentials
 		}
-		var err error
-		p.session, err = redditchat.NewRedditSession(nil, "", "")
+		httpClient, err := p.newLoginHTTPClient()
+		if err == nil {
+			p.session, err = redditchat.NewRedditSession(httpClient, "", "")
+		}
 		if err == nil {
 			err = p.session.PrepareLogin(ctx, p.username)
 		}
@@ -243,7 +297,10 @@ func (p *PasswordLogin) completeStep(ctx context.Context) (*bridgev2.LoginStep, 
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer func() { p.password, p.otp = "", "" }()
+	defer func() {
+		p.password, p.otp = "", ""
+		p.closeLocalTransport()
+	}()
 	token, creds, err := redditchat.CredentialsFromRedditSession(ctx, p.session)
 	if err != nil {
 		return nil, wrapRedditLoginError(err)
@@ -258,6 +315,7 @@ func (p *PasswordLogin) completeStep(ctx context.Context) (*bridgev2.LoginStep, 
 	meta := &UserLoginMetadata{
 		Credentials:     creds,
 		CookiesJSON:     cookiesJSON,
+		ClientVersion:   p.session.ClientVersion,
 		ChatTokenExpiry: token.Expires,
 		Username:        p.username,
 	}
@@ -292,20 +350,21 @@ func serializeCookies(session *redditchat.RedditSession) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cookies := session.Client.Jar.Cookies(u)
-	if len(cookies) == 0 {
-		return "", nil
+	var httpCookies []*http.Cookie
+	if jar, ok := session.Client.Jar.(*redditchat.CookieJar); ok {
+		httpCookies = jar.Snapshot(u)
+	} else {
+		cookies := session.Client.Jar.Cookies(u)
+		httpCookies = make([]*http.Cookie, 0, len(cookies))
+		for _, c := range cookies {
+			httpCookies = append(httpCookies, &http.Cookie{
+				Name:  c.Name,
+				Value: c.Value,
+			})
+		}
 	}
-	httpCookies := make([]*http.Cookie, 0, len(cookies))
-	for _, c := range cookies {
-		httpCookies = append(httpCookies, &http.Cookie{
-			Name:     c.Name,
-			Value:    c.Value,
-			Domain:   c.Domain,
-			Path:     c.Path,
-			Secure:   c.Secure,
-			HttpOnly: c.HttpOnly,
-		})
+	if len(httpCookies) == 0 {
+		return "", nil
 	}
 	b, err := json.Marshal(httpCookies)
 	if err != nil {

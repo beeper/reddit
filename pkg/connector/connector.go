@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.mau.fi/util/exhttp"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -61,6 +62,15 @@ func (rc *RedditConnector) SetMaxFileSize(size int64) { rc.mediaUploadLimit.Stor
 
 func (rc *RedditConnector) GenerateTransactionID(userID id.UserID, roomID id.RoomID, eventType event.Type) networkid.RawTransactionID {
 	return networkid.RawTransactionID(uuid.NewString())
+}
+
+func (rc *RedditConnector) httpClientSettings() *exhttp.ClientSettings {
+	if rc == nil || rc.Bridge == nil {
+		return nil
+	}
+	settings := rc.Bridge.GetHTTPClientSettings()
+	settings.ResponseHeaderTimeout = 0
+	return &settings
 }
 
 func (rc *RedditConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {

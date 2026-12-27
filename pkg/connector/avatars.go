@@ -18,8 +18,6 @@ const (
 	avatarRetryDelay  = 5 * time.Minute
 )
 
-var avatarHTTPClient = redditchat.NewHTTPClient(nil, 30*time.Second)
-
 // Reddit's chat Matrix server returns no avatars, so they come from the web
 // session. A missing icon is cached as empty so it isn't requested on every
 // resync, and failed lookups back off rather than repeat on every sync batch.
@@ -37,7 +35,7 @@ func (r *RedditClient) redditorAvatars(ctx context.Context, userIDs []networkid.
 		if url := r.avatarURLs[userID]; url != "" {
 			avatars[userID] = &bridgev2.Avatar{
 				ID:  networkid.AvatarID(url),
-				Get: func(ctx context.Context) ([]byte, error) { return downloadRedditorAvatar(ctx, url) },
+				Get: func(ctx context.Context) ([]byte, error) { return r.downloadRedditorAvatar(ctx, url) },
 			}
 		}
 	}
@@ -104,12 +102,24 @@ func (r *RedditClient) addMemberAvatars(ctx context.Context, info *bridgev2.Chat
 	return info
 }
 
-func downloadRedditorAvatar(ctx context.Context, url string) ([]byte, error) {
+func (r *RedditClient) downloadRedditorAvatar(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := avatarHTTPClient.Do(req)
+	redditchat.SetImageHeaders(req)
+	client := r.avatarClient
+	if client == nil {
+		var transport http.RoundTripper
+		if r.transport != nil {
+			transport = r.transport
+		}
+		client = redditchat.NewHTTPClient(nil, 30*time.Second, transport)
+		if transport == nil {
+			defer client.CloseIdleConnections()
+		}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, mediaError(ctx, "Reddit avatar download", err)
 	}

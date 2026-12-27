@@ -34,8 +34,8 @@ permissions and invitation limits. Ban/unban and role changes are unsupported.
 
 Blocking from a DM applies to the Reddit account, including posts and comments.
 It requires a saved Reddit login session. Changes made in Reddit are checked on
-connect and approximately once per minute while chat sync is running. Blocking
-does not leave shared groups. Reporting spam alongside blocking is unsupported.
+connect and hourly while chat sync is running. Blocking does not leave shared
+groups. Reporting spam alongside blocking is unsupported.
 
 ## Setup
 

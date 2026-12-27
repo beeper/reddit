@@ -43,15 +43,15 @@ func nativeReactionKey(value string) (string, bool) {
 	return "", false
 }
 
-var reactionHTTPClient = &http.Client{
-	Timeout:   30 * time.Second,
-	Transport: redditchat.ChromeTransport,
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+func newReactionHTTPClient(transport http.RoundTripper) *http.Client {
+	client := redditchat.NewHTTPClient(nil, 30*time.Second, transport)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 || req.URL.Scheme != "https" || req.URL.Host != "i.redd.it" {
 			return errors.New("unexpected reaction image redirect")
 		}
 		return nil
-	},
+	}
+	return client
 }
 
 func (r *RedditClient) reactionImage(ctx context.Context, key string) (string, string, error) {
@@ -68,7 +68,19 @@ func (r *RedditClient) reactionImage(ctx context.Context, key string) (string, s
 		if err != nil {
 			return "", "", err
 		}
-		resp, err := reactionHTTPClient.Do(req)
+		redditchat.SetImageHeaders(req)
+		client := r.reactionClient
+		if client == nil {
+			var transport http.RoundTripper
+			if r.transport != nil {
+				transport = r.transport
+			}
+			client = newReactionHTTPClient(transport)
+			if transport == nil {
+				defer client.CloseIdleConnections()
+			}
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return "", "", mediaError(ctx, "Reddit reaction download", err)
 		}
