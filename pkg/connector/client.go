@@ -31,9 +31,9 @@ type RedditClient struct {
 	avatarClient   *http.Client
 	reactionClient *http.Client
 	rc             *redditchat.Client
-	clientMu     sync.RWMutex
-	session      *redditchat.RedditSession
-	meta         *UserLoginMetadata
+	clientMu       sync.RWMutex
+	session        *redditchat.RedditSession
+	meta           *UserLoginMetadata
 
 	syncMu     sync.Mutex
 	syncCancel context.CancelFunc

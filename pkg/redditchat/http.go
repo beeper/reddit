@@ -32,6 +32,7 @@ const (
 	chromeDocumentPriority   = "u=0, i"
 	clientHTTPErrorPrefix    = "error from client: "
 	maxResponseBodyBytes     = 10 << 20
+	maxZstdWindowBytes       = 8 << 20
 )
 
 var chromeHTTP2Settings = []http2.Setting{
@@ -70,12 +71,21 @@ var chromeHeaderOrder = []string{
 
 var zstdDecoderPool = sync.Pool{
 	New: func() any {
-		d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		d, err := newZstdDecoder(nil)
 		if err != nil {
 			return nil
 		}
 		return d
 	},
+}
+
+func newZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(
+		r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(maxZstdWindowBytes),
+		zstd.WithDecoderMaxMemory(maxZstdWindowBytes),
+	)
 }
 
 type Transport struct {
@@ -344,7 +354,7 @@ func (d *decodedReadCloser) initReader(br *bufio.Reader) error {
 		}
 		var err error
 		if zr == nil {
-			zr, err = zstd.NewReader(br, zstd.WithDecoderConcurrency(1))
+			zr, err = newZstdDecoder(br)
 		} else {
 			err = zr.Reset(br)
 		}
