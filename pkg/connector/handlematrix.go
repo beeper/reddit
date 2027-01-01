@@ -3,6 +3,8 @@ package connector
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
 	"time"
 
 	"maunium.net/go/mautrix"
@@ -11,6 +13,8 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"github.com/beeper/reddit/pkg/redditchat"
 )
 
 var (
@@ -161,12 +165,48 @@ func (r *RedditClient) HandleMatrixReactionRemove(ctx context.Context, msg *brid
 	return wrapRedditError(err)
 }
 
+const recentReadReceiptWindow = 30 * time.Second
+
+var recentReadReceiptRetryDelays = []time.Duration{
+	500 * time.Millisecond,
+	time.Second,
+}
+
+func isMissingReceiptEventError(err error) bool {
+	redditErr, ok := redditchat.ExtractRedditError(err)
+	return ok &&
+		redditErr.StatusCode == http.StatusBadRequest &&
+		redditErr.ErrCode == mautrix.MInvalidParam.ErrCode &&
+		strings.HasPrefix(redditErr.Message, "Missing event ")
+}
+
 func (r *RedditClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
 	roomID := portalIDToRoomID(msg.Portal.ID)
 	if msg.ExactMessage == nil {
 		return nil
 	}
-	return wrapRedditError(r.remote().MarkRead(ctx, roomID, messageIDToEventID(msg.ExactMessage.ID)))
+	eventID := messageIDToEventID(msg.ExactMessage.ID)
+	err := r.remote().MarkRead(ctx, roomID, eventID)
+	if isMissingReceiptEventError(err) && msg.ExactMessage.SenderID == r.userID {
+		age := time.Since(msg.ExactMessage.Timestamp)
+		if age >= -time.Minute && age < recentReadReceiptWindow {
+			for _, delay := range recentReadReceiptRetryDelays {
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if !r.IsLoggedIn() {
+					return bridgev2.ErrNotLoggedIn
+				}
+				err = r.remote().MarkRead(ctx, roomID, eventID)
+				if !isMissingReceiptEventError(err) {
+					break
+				}
+			}
+		}
+	}
+	return wrapRedditError(err)
 }
 
 func (r *RedditClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
