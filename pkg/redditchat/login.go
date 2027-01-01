@@ -14,6 +14,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 )
 
 const (
@@ -128,7 +131,7 @@ func CredentialsFromRedditSession(ctx context.Context, session *RedditSession) (
 	if err != nil {
 		return RedditChatToken{}, Credentials{}, err
 	}
-	creds, err := credentialsFromChatToken(token.Token)
+	creds, err := credentialsFromChatToken(ctx, token.Token)
 	if err != nil {
 		return RedditChatToken{}, Credentials{}, err
 	}
@@ -163,10 +166,14 @@ func (s *RedditSession) RefreshChatToken(ctx context.Context) (RedditChatToken, 
 	req.Header.Set("Sec-Fetch-Dest", "empty")
 	req.Header.Set("Priority", chromeFetchPriority)
 	var token RedditChatToken
-	if err := s.doJSON(req, &token); err != nil {
+	body, err := s.doJSON(req, &token)
+	if err != nil {
 		return RedditChatToken{}, err
 	}
 	if token.Token == "" {
+		zerolog.Ctx(ctx).Warn().
+			Strs("response_shape", shape.JSON(body, 3)).
+			Msg("Reddit chat token response missing token")
 		return RedditChatToken{}, errors.New("reddit login: chat token response did not include token")
 	}
 	return token, nil
@@ -193,8 +200,14 @@ func (s *RedditSession) prepareLogin(ctx context.Context) (string, error) {
 	}
 	text := string(body)
 	if strings.Contains(text, "Please wait for verification") || findFirst(text, `name=["'](js_challenge)["']`) != "" {
-		nextPath, err := solveJSChallenge(text)
+		nextPath, hasSeed, hasToken, err := solveJSChallenge(text)
 		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).
+				Int("body_len", len(body)).
+				Bool("has_seed", hasSeed).
+				Bool("has_token", hasToken).
+				Strs("header_names", shape.Keys(resp.Header)).
+				Msg("Failed to parse Reddit login verification challenge")
 			return "", err
 		}
 		req, err = s.newRequest(ctx, http.MethodGet, nextPath, nil)
@@ -226,6 +239,14 @@ func (s *RedditSession) prepareLogin(ctx context.Context) (string, error) {
 		s.CSRFToken = findFirst(text, `csrf_token":"([^"]+)`, `csrf_token&quot;:&quot;([^&]+)`, `CSRF":"([^"]+)`)
 	}
 	if s.CSRFToken == "" {
+		logEvt := zerolog.Ctx(ctx).Warn().
+			Int("body_len", len(body)).
+			Strs("header_names", shape.Keys(resp.Header))
+		if resp.Request != nil && resp.Request.URL != nil {
+			reqURL := resp.Request.URL.String()
+			logEvt = logEvt.Str("url_shape", shape.URL(reqURL))
+		}
+		logEvt.Msg("Reddit login page missing csrf_token")
 		return "", errors.New("reddit login: csrf_token not found after login page load")
 	}
 	if renderID := findFirst(text, `serverRenderId="([^"]+)`, `renderId=([a-f0-9-]+)`); renderID != "" {
@@ -258,7 +279,7 @@ func (s *RedditSession) checkOIDCRequired(ctx context.Context, username string) 
 	var resp struct {
 		IsSSO bool `json:"is_sso"`
 	}
-	if err := s.doJSON(req, &resp); err != nil {
+	if _, err := s.doJSON(req, &resp); err != nil {
 		return err
 	}
 	if resp.IsSSO {
@@ -301,13 +322,27 @@ func (s *RedditSession) SubmitPassword(ctx context.Context, username, password s
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return false, checkLoginResponseBody(body, ErrInvalidCredentials)
+		if err := checkLoginResponseBody(body, ErrInvalidCredentials); err != nil {
+			logEvt := zerolog.Ctx(ctx).Warn().
+				Str("operation", "sign-in").
+				Strs("response_shape", shape.JSON(body, 3))
+			if reason := redditErrorReason(body); reason != "" {
+				logEvt = logEvt.Str("reason", reason)
+			}
+			logEvt.Msg("Reddit rejected sign-in response")
+			return false, err
+		}
+		return false, nil
 	case http.StatusAccepted:
 		return true, nil
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
-		return false, fmt.Errorf("%w: %w", ErrInvalidCredentials, redditStatusError(resp, body))
+		statusErr := redditStatusError(resp, body)
+		logUnmappedLoginStatus(ctx, resp, body, statusErr)
+		return false, fmt.Errorf("%w: %w", ErrInvalidCredentials, statusErr)
 	default:
-		return false, redditStatusError(resp, body)
+		statusErr := redditStatusError(resp, body)
+		logUnmappedLoginStatus(ctx, resp, body, statusErr)
+		return false, statusErr
 	}
 }
 
@@ -320,11 +355,25 @@ func (s *RedditSession) SubmitOTP(ctx context.Context, username, password, otp s
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return checkLoginResponseBody(body, ErrInvalidOTP)
+		if err := checkLoginResponseBody(body, ErrInvalidOTP); err != nil {
+			logEvt := zerolog.Ctx(ctx).Warn().
+				Str("operation", "two-factor verification").
+				Strs("response_shape", shape.JSON(body, 3))
+			if reason := redditErrorReason(body); reason != "" {
+				logEvt = logEvt.Str("reason", reason)
+			}
+			logEvt.Msg("Reddit rejected two-factor verification response")
+			return err
+		}
+		return nil
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("%w: %w", ErrInvalidOTP, redditStatusError(resp, body))
+		statusErr := redditStatusError(resp, body)
+		logUnmappedLoginStatus(ctx, resp, body, statusErr)
+		return fmt.Errorf("%w: %w", ErrInvalidOTP, statusErr)
 	default:
-		return redditStatusError(resp, body)
+		statusErr := redditStatusError(resp, body)
+		logUnmappedLoginStatus(ctx, resp, body, statusErr)
+		return statusErr
 	}
 }
 
@@ -380,18 +429,27 @@ func (s *RedditSession) newRequest(ctx context.Context, method, path string, bod
 	return req, nil
 }
 
-func (s *RedditSession) doJSON(req *http.Request, out any) error {
+func (s *RedditSession) doJSON(req *http.Request, out any) ([]byte, error) {
 	resp, body, err := s.do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return redditStatusError(resp, body)
+		statusErr := redditStatusError(resp, body)
+		logUnmappedLoginStatus(req.Context(), resp, body, statusErr)
+		return nil, statusErr
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("reddit login: decode response: %w", err)
+		logEvt := zerolog.Ctx(req.Context()).Warn().Err(err).
+			Strs("response_shape", shape.JSON(body, 3))
+		if req.URL != nil {
+			reqURL := req.URL.String()
+			logEvt = logEvt.Str("url_shape", shape.URL(reqURL))
+		}
+		logEvt.Msg("Failed to decode Reddit login JSON response")
+		return nil, fmt.Errorf("reddit login: decode response: %w", err)
 	}
-	return nil
+	return body, nil
 }
 
 func (s *RedditSession) do(req *http.Request) (*http.Response, []byte, error) {
@@ -423,7 +481,7 @@ func (s *RedditSession) csrfToken() string {
 	return ""
 }
 
-func solveJSChallenge(text string) (string, error) {
+func solveJSChallenge(text string) (string, bool, bool, error) {
 	seed := findFirst(text, `await\(async e=>e\+e\)\("([^"]+)"\)`)
 	tokenName := "jsc_token"
 	token := findFirst(text, `name="jsc_token" value="([^"]+)"`)
@@ -433,7 +491,7 @@ func solveJSChallenge(text string) (string, error) {
 	}
 	action := findFirst(text, `<form[^>]+action="([^"]+)"`)
 	if seed == "" || token == "" {
-		return "", errors.New("reddit login: javascript verification challenge not found")
+		return "", seed != "", token != "", errors.New("reddit login: javascript verification challenge not found")
 	}
 	if action == "" {
 		action = "/login/"
@@ -444,12 +502,16 @@ func solveJSChallenge(text string) (string, error) {
 		tokenName:      {token},
 		"jsc_orig_r":   {findFirst(text, `name="jsc_orig_r" value="([^"]*)"`)},
 	}
-	return action + "?" + values.Encode(), nil
+	return action + "?" + values.Encode(), true, true, nil
 }
 
-func credentialsFromChatToken(token string) (Credentials, error) {
+func credentialsFromChatToken(ctx context.Context, token string) (Credentials, error) {
 	payload, err := jwtPayload(token)
 	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Int("token_len", len(token)).
+			Int("jwt_parts", strings.Count(token, ".")+1).
+			Msg("Failed to parse Reddit chat token JWT")
 		return Credentials{}, err
 	}
 	var claims struct {
@@ -457,10 +519,16 @@ func credentialsFromChatToken(token string) (Credentials, error) {
 		AccountID  string `json:"aid"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Strs("claims_shape", shape.JSON(payload, 2)).
+			Msg("Failed to decode Reddit chat token claims")
 		return Credentials{}, fmt.Errorf("reddit login: decode chat token claims: %w", err)
 	}
 	user := firstNonEmpty(claims.LoggedInID, claims.AccountID)
 	if user == "" {
+		zerolog.Ctx(ctx).Warn().
+			Strs("claims_shape", shape.JSON(payload, 2)).
+			Msg("Reddit chat token claims missing user ID")
 		return Credentials{}, errors.New("reddit login: chat token did not include reddit user ID")
 	}
 	return Credentials{
@@ -512,6 +580,9 @@ func matrixWhoamiDevice(ctx context.Context, httpClient *http.Client, token stri
 		DeviceID string `json:"device_id"`
 	}
 	if err := json.Unmarshal(body, &whoami); err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Strs("response_shape", shape.JSON(body, 3)).
+			Msg("Failed to decode Reddit Matrix whoami response")
 		return "", err
 	}
 	return whoami.DeviceID, nil
@@ -642,6 +713,24 @@ func redditStatusError(resp *http.Response, body []byte) error {
 		Field:      field,
 		AlertLevel: level,
 	}
+}
+
+func logUnmappedLoginStatus(ctx context.Context, resp *http.Response, body []byte, err error) {
+	var statusErr *LoginHTTPError
+	if !errors.As(err, &statusErr) || statusErr.Reason != "" {
+		return
+	}
+	if resp.StatusCode < 400 || resp.StatusCode >= 500 || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
+		return
+	}
+	logEvt := zerolog.Ctx(ctx).Warn().
+		Str("operation", statusErr.Operation).
+		Int("status_code", resp.StatusCode).
+		Strs("header_names", shape.Keys(resp.Header))
+	if len(body) > 0 {
+		logEvt = logEvt.Strs("response_shape", shape.JSON(body, 3))
+	}
+	logEvt.Msg("Unmapped Reddit login HTTP error")
 }
 
 func findFirst(text string, patterns ...string) string {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -32,22 +33,68 @@ func (r *RedditClient) fetchReactionEvents(ctx context.Context, key networkid.Po
 		}
 		for _, evt := range page.Chunk {
 			if evt == nil || evt.Type != event.EventReaction || evt.ID == "" || (evt.RoomID != "" && makePortalID(evt.RoomID) != key.ID) {
-				return nil, unbridgeable(errors.New("reaction history has an invalid event identity"))
+				reason := "nil_event"
+				if evt != nil {
+					switch {
+					case evt.Type != event.EventReaction:
+						reason = "unexpected_event_type"
+					case evt.ID == "":
+						reason = "missing_event_id"
+					default:
+						reason = "room_mismatch"
+					}
+				}
+				return nil, unbridgeableWith(errors.New("reaction history has an invalid event identity"), func(e *zerolog.Event) {
+					e.Str("reason", reason)
+					if evt != nil {
+						e.Stringer("reaction_event_id", evt.ID).
+							Stringer("reaction_event_type", evt.Type).
+							Strs("content_shape", eventContentShape(evt))
+					}
+				})
 			}
 			local, server, err := evt.Sender.Parse()
 			if err != nil || server != "reddit.com" || !strings.HasPrefix(local, "t2_") {
 				return nil, unbridgeable(errors.New("reaction history has an invalid sender"))
 			}
 			if err = evt.Content.ParseRaw(event.EventReaction); err != nil && !errors.Is(err, event.ErrContentAlreadyParsed) {
-				return nil, unbridgeable(err)
+				return nil, unbridgeableWith(err, func(e *zerolog.Event) {
+					e.Stringer("reaction_event_id", evt.ID).
+						Stringer("reaction_event_type", evt.Type).
+						Strs("content_shape", eventContentShape(evt))
+				})
 			}
 			relation := evt.Content.AsReaction().RelatesTo
 			if relation.Type != event.RelAnnotation || makeMessageID(relation.EventID) != target || relation.Key == "" {
-				return nil, unbridgeable(errors.New("reaction history belongs to another message"))
+				reason := "empty_key"
+				switch {
+				case relation.Type != event.RelAnnotation:
+					reason = "relation_type_mismatch"
+				case makeMessageID(relation.EventID) != target:
+					reason = "target_mismatch"
+				}
+				return nil, unbridgeableWith(errors.New("reaction history belongs to another message"), func(e *zerolog.Event) {
+					e.Str("reason", reason).
+						Stringer("reaction_event_id", evt.ID).
+						Stringer("reaction_event_type", evt.Type).
+						Strs("content_shape", eventContentShape(evt))
+				})
 			}
 			if redaction := evt.Unsigned.RedactedBecause; redaction != nil {
 				if redaction.Type != event.EventRedaction || redaction.Redacts != evt.ID || (redaction.RoomID != "" && makePortalID(redaction.RoomID) != key.ID) {
-					return nil, unbridgeable(errors.New("reaction history has an invalid removal identity"))
+					reason := "redaction_room_mismatch"
+					switch {
+					case redaction.Type != event.EventRedaction:
+						reason = "redaction_type_mismatch"
+					case redaction.Redacts != evt.ID:
+						reason = "redaction_target_mismatch"
+					}
+					return nil, unbridgeableWith(errors.New("reaction history has an invalid removal identity"), func(e *zerolog.Event) {
+						e.Str("reason", reason).
+							Stringer("reaction_event_id", evt.ID).
+							Stringer("redaction_type", redaction.Type).
+							Strs("redaction_shape", eventContentShape(redaction))
+					})
 				}
 			}
 			events = append(events, evt)

@@ -106,6 +106,15 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 			// removals use remote events; history must not send Matrix events or
 			// mutate bridgev2's mappings as a side effect of fetching a page.
 			if evt.Type != event.EventMessage && evt.Type != event.EventSticker {
+				if evt.Type != event.EventReaction && evt.Type != event.EventRedaction {
+					if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+						e.Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
+							Stringer("event_id", evt.ID).
+							Stringer("event_type", evt.Type).
+							Strs("content_shape", eventContentShape(evt)).
+							Msg("Ignoring unhandled Reddit history event")
+					}
+				}
 				continue
 			}
 			if evt.ID == "" || evt.Sender == "" {
@@ -116,6 +125,13 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 				continue
 			}
 			if evt.Content.AsMessage().RelatesTo.GetReplaceID() != "" {
+				if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+					e.Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
+						Stringer("event_id", evt.ID).
+						Stringer("event_type", evt.Type).
+						Strs("content_shape", eventContentShape(evt)).
+						Msg("Ignoring unsupported Reddit history edit")
+				}
 				continue
 			}
 			if params.ThreadRoot != "" && evt.Unsigned.RedactedBecause == nil && makeMessageID(evt.Content.AsMessage().RelatesTo.GetThreadParent()) != params.ThreadRoot {
@@ -136,7 +152,7 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 			if evt.Unsigned.RedactedBecause == nil {
 				reactions, err = r.backfillReactions(ctx, params.Portal.PortalKey, makeMessageID(evt.ID))
 				if isUnbridgeable(err) {
-					zerolog.Ctx(ctx).Warn().Err(err).Stringer("event_id", evt.ID).Msg("Skipping unbridgeable Reddit history reactions")
+					applyUnbridgeableFields(zerolog.Ctx(ctx).Warn().Err(err).Stringer("event_id", evt.ID), err).Msg("Skipping unbridgeable Reddit history reactions")
 				} else if err != nil {
 					return nil, err
 				}
@@ -165,7 +181,11 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 
 // Map the placeholder to the native ID so replies and reactions to it resolve.
 func (r *RedditClient) historyPlaceholder(ctx context.Context, evt *event.Event, err error) *bridgev2.BackfillMessage {
-	zerolog.Ctx(ctx).Warn().Err(err).Stringer("event_id", evt.ID).Msg("Failed to convert Reddit history message, using placeholder")
+	logEvt := zerolog.Ctx(ctx).Warn().Err(err).
+		Stringer("event_id", evt.ID).
+		Stringer("event_type", evt.Type).
+		Strs("content_shape", eventContentShape(evt))
+	applyUnbridgeableFields(logEvt, err).Msg("Failed to convert Reddit history message, using placeholder")
 	return &bridgev2.BackfillMessage{
 		ConvertedMessage: &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{
 			Type:    event.EventMessage,

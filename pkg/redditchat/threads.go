@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -52,20 +54,50 @@ func (c *Client) ThreadMessages(ctx context.Context, room id.RoomID, root id.Eve
 	for _, raw := range contextEvents.Events {
 		evt, sequence, err := parseSequencedEvent(raw)
 		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).
+				Stringer("room_id", room).
+				Stringer("root_event_id", root).
+				Strs("event_shape", shape.JSON(raw, 3)).
+				Msg("Failed to decode Reddit thread root context event")
 			return nil, err
 		}
 		if evt.ID != root {
 			continue
 		}
 		if parent != "" || (evt.RoomID != "" && evt.RoomID != room) {
+			reason := "duplicate_root"
+			if evt.RoomID != "" && evt.RoomID != room {
+				reason = "room_mismatch"
+			}
+			zerolog.Ctx(ctx).Warn().
+				Stringer("room_id", room).
+				Stringer("root_event_id", root).
+				Str("reason", reason).
+				Strs("event_shape", shape.JSON(raw, 3)).
+				Msg("Reddit thread root has conflicting identity")
 			return nil, errors.New("thread root has conflicting identity")
 		}
 		if _, err = strconv.ParseUint(sequence, 10, 64); err != nil {
+			zerolog.Ctx(ctx).Warn().
+				Stringer("room_id", room).
+				Stringer("root_event_id", root).
+				Str("reason", "invalid_sequence").
+				Bool("has_seq_id", sequence != "").
+				Strs("event_shape", shape.JSON(raw, 3)).
+				Msg("Reddit thread root has invalid native sequence")
 			return nil, errors.New("thread root has an invalid native sequence")
 		}
 		parent = sequence
 	}
 	if parent == "" {
+		logEvt := zerolog.Ctx(ctx).Warn().
+			Stringer("room_id", room).
+			Stringer("root_event_id", root).
+			Int("events_returned", len(contextEvents.Events))
+		if len(contextEvents.Events) > 0 {
+			logEvt = logEvt.Strs("first_event_shape", shape.JSON(contextEvents.Events[0], 2))
+		}
+		logEvt.Msg("Reddit thread root not returned in context")
 		return nil, errors.New("thread root was not returned by Reddit")
 	}
 	query = map[string]string{"parent": parent, "dir": "b", "before": strconv.Itoa(limit)}
@@ -87,11 +119,31 @@ func (c *Client) ThreadMessages(ctx context.Context, room id.RoomID, root id.Eve
 	for i, raw := range page.Events {
 		evt, sequence, err := parseSequencedEvent(raw)
 		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).
+				Stringer("room_id", room).
+				Stringer("root_event_id", root).
+				Strs("event_shape", shape.JSON(raw, 3)).
+				Msg("Failed to decode Reddit thread history event")
 			return nil, err
 		}
 		child, ok := strings.CutPrefix(sequence, parent+".")
 		seq, parseErr := strconv.ParseUint(child, 10, 64)
 		if !ok || parseErr != nil || (from != "" && seq > boundary) || (evt.RoomID != "" && evt.RoomID != room) {
+			reason := "room_mismatch"
+			switch {
+			case !ok:
+				reason = "missing_parent_prefix"
+			case parseErr != nil:
+				reason = "invalid_child_sequence"
+			case from != "" && seq > boundary:
+				reason = "sequence_out_of_range"
+			}
+			zerolog.Ctx(ctx).Warn().
+				Stringer("room_id", room).
+				Stringer("root_event_id", root).
+				Str("reason", reason).
+				Strs("event_shape", shape.JSON(raw, 3)).
+				Msg("Reddit thread history event is outside requested stream")
 			return nil, errors.New("thread history event is outside the requested stream")
 		}
 		if i == 0 || seq < oldest {

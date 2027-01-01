@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
@@ -70,7 +71,7 @@ func (r *RedditClient) claimUncachedRedditors(userIDs []networkid.UserID) []stri
 func (r *RedditClient) fetchRedditorIcons(ctx context.Context, redditorIDs []string) {
 	icons, err := r.session.GetRedditorIcons(ctx, redditorIDs)
 	if err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to fetch Reddit avatars")
+		withWireErrorShape(zerolog.Ctx(ctx).Warn().Err(err), err).Msg("Failed to fetch Reddit avatars")
 	}
 	r.avatarMu.Lock()
 	defer r.avatarMu.Unlock()
@@ -105,6 +106,9 @@ func (r *RedditClient) addMemberAvatars(ctx context.Context, info *bridgev2.Chat
 func (r *RedditClient) downloadRedditorAvatar(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
+		zerolog.Ctx(ctx).Warn().
+			Str("url_shape", shape.URL(url)).
+			Msg("Failed to build Reddit avatar request")
 		return nil, err
 	}
 	redditchat.SetImageHeaders(req)
@@ -125,6 +129,11 @@ func (r *RedditClient) downloadRedditorAvatar(ctx context.Context, url string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+			e.Int("status_code", resp.StatusCode).
+				Str("url_shape", shape.URL(url)).
+				Msg("Reddit avatar download returned non-OK status")
+		}
 		return nil, fmt.Errorf("reddit avatar is unavailable (HTTP %d)", resp.StatusCode)
 	}
 	return readMediaBounded(resp.Body, 2*1024*1024)

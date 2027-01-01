@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -153,7 +154,7 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 					err = refreshErr
 				}
 			}
-			log.Warn().Err(err).Msg("Sync failed, backing off")
+			withHTTPErrorShape(log.Warn().Err(err), err).Msg("Sync failed, backing off")
 			r.userLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateTransientDisconnect,
 				Error:      "reddit-sync-error",
@@ -175,7 +176,7 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 				if ctx.Err() != nil {
 					return false
 				}
-				log.Warn().Err(blockErr).Msg("Failed to synchronize Reddit block list")
+				withWireErrorShape(log.Warn().Err(blockErr), blockErr).Msg("Failed to synchronize Reddit block list")
 				nextBlockSync = time.Now().Add(blockSyncRetryInterval)
 			} else {
 				nextBlockSync = time.Now().Add(blockSyncInterval)
@@ -192,7 +193,7 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Error().Err(err).Msg("Failed to process Reddit sync; retaining cursor")
+			withHTTPErrorShape(log.Error().Err(err), err).Msg("Failed to process Reddit sync; retaining cursor")
 			r.userLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateTransientDisconnect,
 				Error:      "reddit-sync-apply-failed",
@@ -249,7 +250,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if r.meta.HiddenRooms[roomID] {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots), roomID, ""); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -257,7 +258,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if r.meta.HiddenRooms[roomID] {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleInvitedRoom(ctx, roomID, invited), roomID, ""); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleInvitedRoom(ctx, roomID, invited), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -271,7 +272,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if len(peek.State.Events)+len(peek.Timeline.Events)+len(peek.Ephemeral.Events) == 0 {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots), roomID, ""); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -290,7 +291,24 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 	return nil
 }
 
-func skipUnbridgeable(ctx context.Context, err error, roomID id.RoomID, eventID id.EventID) error {
+func eventContentShape(evt *event.Event) []string {
+	if evt == nil {
+		return nil
+	}
+	if len(evt.Content.VeryRaw) > 0 {
+		return shape.JSON(evt.Content.VeryRaw, 4)
+	}
+	if evt.Content.Raw == nil && evt.Content.Parsed == nil {
+		return nil
+	}
+	raw, err := json.Marshal(&evt.Content)
+	if err != nil {
+		return nil
+	}
+	return shape.JSON(raw, 4)
+}
+
+func skipUnbridgeable(ctx context.Context, err error, roomID id.RoomID, evt *event.Event) error {
 	if !isUnbridgeable(err) {
 		return err
 	}
@@ -298,7 +316,17 @@ func skipUnbridgeable(ctx context.Context, err error, roomID id.RoomID, eventID 
 	if errors.Is(err, errKnownUnsupportedChatType) {
 		level = zerolog.DebugLevel
 	}
-	zerolog.Ctx(ctx).WithLevel(level).Err(err).Stringer("room_id", roomID).Stringer("event_id", eventID).Msg("Skipping unbridgeable Reddit data")
+	if logEvt := zerolog.Ctx(ctx).WithLevel(level); logEvt.Enabled() {
+		var eventID id.EventID
+		logEvt = logEvt.Err(err).Stringer("room_id", roomID)
+		if evt != nil {
+			eventID = evt.ID
+			logEvt = logEvt.Stringer("event_id", eventID).Stringer("event_type", evt.Type).Strs("content_shape", eventContentShape(evt))
+		} else {
+			logEvt = logEvt.Stringer("event_id", eventID)
+		}
+		applyUnbridgeableFields(logEvt, err).Msg("Skipping unbridgeable Reddit data")
+	}
 	return nil
 }
 
@@ -317,7 +345,7 @@ func (r *RedditClient) applyHiddenChatData(ctx context.Context, resp *redditchat
 				}
 				hidden, err := parseHiddenChat(evt)
 				if err != nil {
-					zerolog.Ctx(ctx).Warn().Err(err).Stringer("room_id", roomID).Stringer("event_id", evt.ID).Msg("Skipping unbridgeable Reddit hidden chat state")
+					zerolog.Ctx(ctx).Warn().Err(err).Stringer("room_id", roomID).Stringer("event_id", evt.ID).Strs("content_shape", eventContentShape(evt)).Msg("Skipping unbridgeable Reddit hidden chat state")
 					continue
 				}
 				if hidden {
@@ -352,7 +380,7 @@ func (r *RedditClient) unhideChatsWithNewMessages(ctx context.Context, resp *red
 			if err != nil && !isPermanentHTTPError(err) {
 				return wrapRedditError(err)
 			} else if err != nil {
-				zerolog.Ctx(ctx).Warn().Err(err).Stringer("room_id", roomID).Msg("Failed to unhide Reddit chat natively")
+				withHTTPErrorShape(zerolog.Ctx(ctx).Warn().Err(err).Stringer("room_id", roomID), err).Msg("Failed to unhide Reddit chat natively")
 			}
 			delete(r.meta.HiddenRooms, roomID)
 		}
@@ -401,7 +429,7 @@ func (r *RedditClient) handleRoomUpdate(ctx context.Context, roomID id.RoomID, j
 		if evt == nil {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleTimelineEvent(ctx, portalKey, evt), roomID, evt.ID); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleTimelineEvent(ctx, portalKey, evt), roomID, evt); err != nil {
 			return err
 		}
 	}
@@ -416,6 +444,11 @@ func (r *RedditClient) handleInvitedRoom(ctx context.Context, roomID id.RoomID, 
 	}
 	state, key, err := r.roomState(ctx, roomID, joined)
 	if err != nil {
+		if errors.Is(err, errMissingChatType) {
+			return unbridgeableWith(err, func(e *zerolog.Event) {
+				e.Strs("state_types", inviteStateTypes(invited))
+			})
+		}
 		return err
 	}
 	request := r.pendingRequestEvent(state, key)
@@ -460,6 +493,15 @@ func (r *RedditClient) handleTimelineEvent(ctx context.Context, portalKey networ
 	default:
 		// Membership, name, avatar changes etc. are picked up by the next
 		// ChatResync. Typing/receipts come through ephemeral events.
+		if evt.StateKey == nil {
+			if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+				e.Stringer("room_id", portalIDToRoomID(portalKey.ID)).
+					Stringer("event_id", evt.ID).
+					Stringer("event_type", evt.Type).
+					Strs("content_shape", eventContentShape(evt)).
+					Msg("Ignoring unhandled Reddit timeline event")
+			}
+		}
 	}
 	return nil
 }
@@ -495,7 +537,18 @@ func (r *RedditClient) queueMessage(ctx context.Context, key networkid.PortalKey
 			Timestamp: time.UnixMilli(evt.Timestamp), StreamOrder: evt.Timestamp,
 		},
 		ID: makeMessageID(evt.ID), TransactionID: networkid.TransactionID(evt.Unsigned.TransactionID),
-		Data: evt, ConvertMessageFunc: r.convertMessage,
+		Data: evt,
+		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *event.Event) (*bridgev2.ConvertedMessage, error) {
+			converted, err := r.convertMessage(ctx, portal, intent, data)
+			if isUnbridgeable(err) {
+				logEvt := zerolog.Ctx(ctx).Warn().Err(err).
+					Stringer("event_id", data.ID).
+					Stringer("event_type", data.Type).
+					Strs("content_shape", eventContentShape(data))
+				applyUnbridgeableFields(logEvt, err).Msg("Failed to convert Reddit message")
+			}
+			return converted, err
+		},
 	})
 	return nil
 }
