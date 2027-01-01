@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -23,7 +24,11 @@ func (r *RedditClient) convertMessage(ctx context.Context, portal *bridgev2.Port
 			return nil, errors.New("deleted message requires a portal")
 		}
 		if err := validateTombstone(portal.PortalKey, src); err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Stringer("event_id", src.ID).Msg("Reddit deletion proof failed validation, hiding deleted message")
+			zerolog.Ctx(ctx).Warn().Err(err).
+				Stringer("event_id", src.ID).
+				Stringer("event_type", src.Type).
+				Strs("redaction_shape", eventContentShape(src.Unsigned.RedactedBecause)).
+				Msg("Reddit deletion proof failed validation, hiding deleted message")
 		}
 		return &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{
 			ID: "", Type: event.EventMessage, Content: &event.MessageEventContent{}, DontBridge: true,
@@ -53,6 +58,12 @@ func (r *RedditClient) convertMessage(ctx context.Context, portal *bridgev2.Port
 			partType = event.EventSticker
 			if key, ok := strings.CutPrefix(string(original.URL), redditStickerPrefix); ok {
 				content.Info.BridgedSticker = &event.BridgedSticker{Network: "reddit", ID: key, PackURL: stickerPackURL}
+			} else {
+				zerolog.Ctx(ctx).Debug().
+					Stringer("event_id", src.ID).
+					Str("url_shape", shape.URL(string(original.URL))).
+					Strs("content_shape", eventContentShape(src)).
+					Msg("Unrecognized Reddit sticker URI format")
 			}
 		}
 	case content.MsgType == event.MsgText, content.MsgType == event.MsgNotice, content.MsgType == event.MsgEmote:
@@ -60,7 +71,9 @@ func (r *RedditClient) convertMessage(ctx context.Context, portal *bridgev2.Port
 			r.convertMentions(portal, &content)
 		}
 	default:
-		return nil, bridgev2.ErrUnsupportedMessageType
+		return nil, unbridgeableWith(bridgev2.ErrUnsupportedMessageType, func(e *zerolog.Event) {
+			e.Str("msgtype", string(content.MsgType))
+		})
 	}
 
 	out := &bridgev2.ConvertedMessage{

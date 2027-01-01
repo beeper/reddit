@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -88,13 +89,24 @@ func (r *RedditClient) convertRedaction(ctx context.Context, key networkid.Porta
 		return nil, unbridgeable(errors.New("reddit returned another deletion target"))
 	}
 	if err = validateTombstone(key, target); err != nil {
-		return nil, unbridgeable(err)
+		return nil, unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Stringer("target_event_id", target.ID).
+				Stringer("target_event_type", target.Type).
+				Strs("target_content_shape", eventContentShape(target))
+		})
 	}
 	if proof := target.Unsigned.RedactedBecause; proof.ID != removal.ID || proof.Sender != removal.Sender || proof.Timestamp != removal.Timestamp {
 		return nil, unbridgeable(errors.New("reddit returned a different deletion proof"))
 	}
 	removed, err := r.convertDeletedEvent(key, target)
-	return removed, unbridgeable(err)
+	if err != nil {
+		return nil, unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Stringer("target_event_id", target.ID).
+				Stringer("target_event_type", target.Type).
+				Strs("target_content_shape", eventContentShape(target))
+		})
+	}
+	return removed, nil
 }
 
 func (r *RedditClient) convertDeletedEvent(key networkid.PortalKey, target *event.Event) (bridgev2.RemoteEvent, error) {

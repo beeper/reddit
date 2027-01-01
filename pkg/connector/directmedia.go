@@ -2,8 +2,10 @@ package connector
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -48,6 +50,9 @@ func (rc *RedditConnector) Download(ctx context.Context, mediaID networkid.Media
 		return nil, err
 	}
 	if _, err = imageMIME(data); err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Str("detected_mime", http.DetectContentType(data)).
+			Msg("Unsupported Reddit direct media MIME type")
 		return nil, err
 	}
 	return mediaproxy.GetMediaResponseRawData(data), nil

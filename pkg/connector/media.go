@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
@@ -103,7 +105,9 @@ func (r *RedditClient) downloadRedditMedia(ctx context.Context, uri id.ContentUR
 	}
 	parsed, err := uri.Parse()
 	if err != nil || parsed.IsEmpty() || parsed.Homeserver != "reddit.com" {
-		return nil, unbridgeable(errors.New("attachment is not a Reddit media URI"))
+		return nil, unbridgeableWith(errors.New("attachment is not a Reddit media URI"), func(e *zerolog.Event) {
+			e.Str("url_shape", shape.URL(string(uri)))
+		})
 	}
 	resp, err := r.remote().DownloadMedia(ctx, parsed)
 	if err != nil {
@@ -154,7 +158,9 @@ func (r *RedditClient) receiveMedia(ctx context.Context, portal *bridgev2.Portal
 	}
 	mime, err := imageMIME(data)
 	if err != nil {
-		return err
+		return unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Str("detected_mime", http.DetectContentType(data))
+		})
 	}
 	url, file, err := intent.UploadMedia(ctx, portal.MXID, data, content.GetFileName(), mime)
 	if err != nil {
@@ -170,7 +176,9 @@ func (r *RedditClient) receiveMedia(ctx context.Context, portal *bridgev2.Portal
 		}
 		thumbMIME, err := imageMIME(thumb)
 		if err != nil {
-			return err
+			return unbridgeableWith(err, func(e *zerolog.Event) {
+				e.Str("detected_mime", http.DetectContentType(thumb))
+			})
 		}
 		content.Info.ThumbnailURL, content.Info.ThumbnailFile, err = intent.UploadMedia(ctx, portal.MXID, thumb, "thumbnail", thumbMIME)
 		if err != nil {
@@ -194,6 +202,11 @@ func (r *RedditClient) uploadRedditMedia(ctx context.Context, intent bridgev2.Ma
 		}
 	}
 	if limit <= 0 {
+		zerolog.Ctx(ctx).Warn().
+			Int64("upload_size", config.UploadSize).
+			Int("reddit_upload_size_count", len(config.RedditUploadSize)).
+			Strs("reddit_upload_size_keys", shape.Keys(config.RedditUploadSize)).
+			Msg("Reddit media config returned no valid upload limit")
 		return "", 0, "", errors.New("reddit did not provide a valid upload limit")
 	}
 	var data []byte
@@ -224,6 +237,10 @@ func (r *RedditClient) uploadRedditMedia(ctx context.Context, intent bridgev2.Ma
 		return "", 0, "", mediaError(ctx, "Reddit media upload", err)
 	}
 	if upload.ContentURI.IsEmpty() || upload.ContentURI.Homeserver != "reddit.com" {
+		uploadURI := upload.ContentURI.String()
+		zerolog.Ctx(ctx).Warn().
+			Str("url_shape", shape.URL(uploadURI)).
+			Msg("Reddit media upload returned unrecognized URI")
 		return "", 0, "", errors.New("reddit upload returned an invalid media identity")
 	}
 	return upload.ContentURI.CUString(), len(data), mime, nil

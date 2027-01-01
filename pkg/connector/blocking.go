@@ -5,9 +5,12 @@ import (
 	"errors"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
+
+	"github.com/beeper/reddit/pkg/redditchat"
 )
 
 var _ bridgev2.UserBlockingNetworkAPI = (*RedditClient)(nil)
@@ -30,6 +33,9 @@ func (r *RedditClient) HandleMatrixBlockUser(ctx context.Context, msg *bridgev2.
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := r.session.SetUserBlocked(ctx, string(userID), msg.Content.Block); err != nil {
+		if field, s := redditchat.ErrorShape(err); len(s) > 0 {
+			zerolog.Ctx(ctx).Warn().Err(err).Strs(field, s).Msg("Failed to update Reddit block state")
+		}
 		return wrapRedditError(err)
 	}
 	r.blockMu.Lock()

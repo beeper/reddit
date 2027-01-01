@@ -4,13 +4,17 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
 // unbridgeableError marks native data that can never be bridged, so skipping it
 // is safe. Any other failure, such as a network error, must be retried.
-type unbridgeableError struct{ error }
+type unbridgeableError struct {
+	error
+	log func(*zerolog.Event)
+}
 
 func (e unbridgeableError) Unwrap() error { return e.error }
 
@@ -18,7 +22,29 @@ func unbridgeable(err error) error {
 	if err == nil {
 		return nil
 	}
-	return unbridgeableError{err}
+	if errors.As(err, new(unbridgeableError)) {
+		return err
+	}
+	return unbridgeableError{error: err}
+}
+
+func unbridgeableWith(err error, log func(*zerolog.Event)) error {
+	if err == nil {
+		return nil
+	}
+	if log == nil {
+		return unbridgeable(err)
+	}
+	return unbridgeableError{error: err, log: log}
+}
+
+func applyUnbridgeableFields(evt *zerolog.Event, err error) *zerolog.Event {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if u, ok := cur.(unbridgeableError); ok && u.log != nil {
+			u.log(evt)
+		}
+	}
+	return evt
 }
 
 func isUnbridgeable(err error) bool {

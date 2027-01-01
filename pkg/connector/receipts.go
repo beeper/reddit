@@ -79,7 +79,7 @@ func (r *RedditClient) handleEphemeralEvents(ctx context.Context, key networkid.
 		if evt.Type == event.EphemeralEventTyping {
 			typings, err := r.convertTyping(key, evt)
 			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Stringer("portal_key", key).Msg("Failed to convert Reddit typing event, skipping")
+				zerolog.Ctx(ctx).Err(err).Stringer("portal_key", key).Strs("content_shape", eventContentShape(evt)).Msg("Failed to convert Reddit typing event, skipping")
 				continue
 			}
 			for _, typing := range typings {
@@ -88,6 +88,11 @@ func (r *RedditClient) handleEphemeralEvents(ctx context.Context, key networkid.
 			continue
 		}
 		if evt.Type != event.EphemeralEventReceipt {
+			zerolog.Ctx(ctx).Debug().
+				Stringer("portal_key", key).
+				Stringer("event_type", evt.Type).
+				Strs("content_shape", eventContentShape(evt)).
+				Msg("Ignoring unhandled Reddit ephemeral event")
 			continue
 		}
 		receipts, err := r.convertReadReceipts(key, evt)

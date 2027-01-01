@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -43,10 +45,17 @@ func nativeReactionKey(value string) (string, bool) {
 	return "", false
 }
 
+var reactionAssetKeyPattern = regexp.MustCompile(`^[a-z0-9]+\.(gif|png|jpe?g|webp)$`)
+
 func newReactionHTTPClient(transport http.RoundTripper) *http.Client {
 	client := redditchat.NewHTTPClient(nil, 30*time.Second, transport)
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 || req.URL.Scheme != "https" || req.URL.Host != "i.redd.it" {
+			redirURL := req.URL.String()
+			zerolog.Ctx(req.Context()).Warn().
+				Int("redirect_count", len(via)).
+				Str("url_shape", shape.URL(redirURL)).
+				Msg("Rejected unexpected Reddit reaction image redirect")
 			return errors.New("unexpected reaction image redirect")
 		}
 		return nil
@@ -58,6 +67,13 @@ func (r *RedditClient) reactionImage(ctx context.Context, key string) (string, s
 	asset, known := redditchat.ReactionAssetByKey(key)
 	if !known {
 		// Preserve unknown future keys visibly, without fetching arbitrary URLs.
+		logEvt := zerolog.Ctx(ctx).Debug().Int("key_len", len(key))
+		if reactionAssetKeyPattern.MatchString(key) {
+			logEvt = logEvt.Str("reaction_key", key)
+		} else if strings.Contains(key, "://") {
+			logEvt = logEvt.Str("url_shape", shape.URL(key))
+		}
+		logEvt.Msg("Unrecognized Reddit reaction key")
 		return key, "", nil
 	}
 	r.main.emojiMu.Lock()
@@ -98,7 +114,9 @@ func (r *RedditClient) reactionImage(ctx context.Context, key string) (string, s
 		}
 		mime, err := imageMIME(data)
 		if err != nil {
-			return "", "", err
+			return "", "", unbridgeableWith(err, func(e *zerolog.Event) {
+				e.Str("detected_mime", http.DetectContentType(data))
+			})
 		}
 		// Public emoji assets use unencrypted media, since a Matrix reaction key
 		// cannot carry attachment decryption metadata. Private images never use this.
@@ -187,7 +205,7 @@ func (r *RedditClient) reactionEmoji(ctx context.Context, key string) (string, s
 		return emoji, shortcode, err
 	}
 	asset, _ := redditchat.ReactionAssetByKey(key)
-	zerolog.Ctx(ctx).Warn().Err(err).Str("reaction", asset.Name).Msg("Failed to fetch Reddit reaction image, using text")
+	applyUnbridgeableFields(zerolog.Ctx(ctx).Warn().Err(err).Str("reaction", asset.Name), err).Msg("Failed to fetch Reddit reaction image, using text")
 	for unicode, name := range reactionAliases {
 		if name == asset.Name {
 			return unicode, "", nil
@@ -256,9 +274,14 @@ func (r *RedditClient) downloadStickerPack(ctx context.Context) (*bridgev2.Impor
 			var mime string
 			if err == nil {
 				mime, err = imageMIME(data)
+				if err != nil {
+					err = unbridgeableWith(err, func(e *zerolog.Event) {
+						e.Str("detected_mime", http.DetectContentType(data))
+					})
+				}
 			}
 			if err != nil {
-				zerolog.Ctx(ctx).Warn().Err(err).Str("sticker", sticker.Key).Msg("Failed to download Reddit sticker, skipping")
+				applyUnbridgeableFields(zerolog.Ctx(ctx).Warn().Err(err).Str("sticker", sticker.Key), err).Msg("Failed to download Reddit sticker, skipping")
 				continue
 			}
 			uri, file, err := r.main.Bridge.Bot.UploadMedia(ctx, "", data, sticker.Key, mime)

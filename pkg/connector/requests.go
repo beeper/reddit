@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -103,13 +104,19 @@ func (r *RedditClient) inviteSnapshot(invited *mautrix.SyncInvitedRoom) (*mautri
 			}
 			var member event.MemberEventContent
 			if err = json.Unmarshal(data, &member); err != nil {
-				return nil, err
+				return nil, unbridgeableWith(err, func(e *zerolog.Event) {
+					e.Stringer("event_type", evt.Type).
+						Strs("content_shape", eventContentShape(evt)).
+						Strs("state_types", inviteStateTypes(invited))
+				})
 			}
 			ownInvite, isDirect = member.Membership == event.MembershipInvite, member.IsDirect
 		}
 	}
 	if !ownInvite {
-		return nil, errors.New("reddit invitation does not identify the logged-in account")
+		return nil, unbridgeableWith(errors.New("reddit invitation does not identify the logged-in account"), func(e *zerolog.Event) {
+			e.Strs("state_types", inviteStateTypes(invited))
+		})
 	}
 	// Native DM membership carries is_direct. If stripped invite state omits
 	// com.reddit.chat.type, this is an explicit identity hint, not a member-count

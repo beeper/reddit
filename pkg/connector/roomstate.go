@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"maps"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -61,6 +64,14 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 	if joined.StateAfter != nil {
 		lists = append(lists, joined.StateAfter.Events)
 	}
+	wrapStateErr := func(evt *event.Event, err error) error {
+		return unbridgeableWith(err, func(e *zerolog.Event) {
+			if evt.ID != "" {
+				e.Stringer("state_event_id", evt.ID)
+			}
+			e.Stringer("event_type", evt.Type).Strs("content_shape", eventContentShape(evt))
+		})
+	}
 	for _, list := range lists {
 		for _, evt := range list {
 			if evt == nil || evt.StateKey == nil {
@@ -68,7 +79,7 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 			}
 			data, err := json.Marshal(&evt.Content)
 			if err != nil {
-				return nil, fmt.Errorf("encode room state: %w", err)
+				return nil, wrapStateErr(evt, fmt.Errorf("encode room state: %w", err))
 			}
 			switch evt.Type.Type {
 			case "com.reddit.chat.type":
@@ -76,20 +87,20 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 					Type string `json:"type"`
 				}
 				if err = json.Unmarshal(data, &content); err != nil {
-					return nil, err
+					return nil, wrapStateErr(evt, err)
 				}
 				if next.Type != "" && next.Type != content.Type {
-					return nil, errors.New("reddit chat type changed; portal migration required")
+					return nil, wrapStateErr(evt, errors.New("reddit chat type changed; portal migration required"))
 				}
 				next.Type = content.Type
 			case "m.room.member":
 				var content event.MemberEventContent
 				if err = json.Unmarshal(data, &content); err != nil {
-					return nil, err
+					return nil, wrapStateErr(evt, err)
 				}
 				uid := id.UserID(*evt.StateKey)
 				if _, _, err = uid.Parse(); err != nil {
-					return nil, errors.New("invalid Reddit room member ID")
+					return nil, wrapStateErr(evt, errors.New("invalid Reddit room member ID"))
 				}
 				if content.Membership == event.MembershipJoin || content.Membership == event.MembershipInvite {
 					member := next.Members[uid]
@@ -101,24 +112,24 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 				} else if content.Membership == event.MembershipLeave || content.Membership == event.MembershipBan {
 					delete(next.Members, uid)
 				} else {
-					return nil, errors.New("unsupported Reddit member state")
+					return nil, wrapStateErr(evt, errors.New("unsupported Reddit member state"))
 				}
 			case "m.room.name":
 				var content event.RoomNameEventContent
 				if err = json.Unmarshal(data, &content); err != nil {
-					return nil, err
+					return nil, wrapStateErr(evt, err)
 				}
 				next.Name = ptr.Ptr(content.Name)
 			case "m.room.topic":
 				var content event.TopicEventContent
 				if err = json.Unmarshal(data, &content); err != nil {
-					return nil, err
+					return nil, wrapStateErr(evt, err)
 				}
 				next.Topic = ptr.Ptr(content.Topic)
 			case "m.room.power_levels":
 				var content event.PowerLevelsEventContent
 				if err = json.Unmarshal(data, &content); err != nil {
-					return nil, err
+					return nil, wrapStateErr(evt, err)
 				}
 				next.PowerLevels = &content
 			}
@@ -131,6 +142,63 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 		next.InvitedCount = joined.Summary.InvitedMemberCount
 	}
 	return next, nil
+}
+
+func roomStateTypes(joined *mautrix.SyncJoinedRoom) []string {
+	if joined == nil {
+		return nil
+	}
+	types := exmaps.Set[string]{}
+	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
+	if joined.StateAfter != nil {
+		lists = append(lists, joined.StateAfter.Events)
+	}
+	for _, list := range lists {
+		for _, evt := range list {
+			if evt != nil && evt.StateKey != nil && evt.Type.Type != "" {
+				types.Add(evt.Type.Type)
+			}
+		}
+	}
+	if len(types) == 0 {
+		return nil
+	}
+	return shape.Keys(types)
+}
+
+func inviteStateTypes(invited *mautrix.SyncInvitedRoom) []string {
+	if invited == nil {
+		return nil
+	}
+	types := exmaps.Set[string]{}
+	for _, evt := range invited.State.Events {
+		if evt != nil && evt.StateKey != nil && evt.Type.Type != "" {
+			types.Add(evt.Type.Type)
+		}
+	}
+	if len(types) == 0 {
+		return nil
+	}
+	return shape.Keys(types)
+}
+
+func roomChatTypeShape(joined *mautrix.SyncJoinedRoom) []string {
+	if joined == nil {
+		return nil
+	}
+	var latest *event.Event
+	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
+	if joined.StateAfter != nil {
+		lists = append(lists, joined.StateAfter.Events)
+	}
+	for _, list := range lists {
+		for _, evt := range list {
+			if evt != nil && evt.StateKey != nil && evt.Type.Type == "com.reddit.chat.type" {
+				latest = evt
+			}
+		}
+	}
+	return eventContentShape(latest)
 }
 
 func chatTypeChanged(current string, joined *mautrix.SyncJoinedRoom) bool {
@@ -183,7 +251,9 @@ func (r *RedditClient) roomState(ctx context.Context, roomID id.RoomID, joined *
 	}
 	next, err := mergeRoomState(previous, joined)
 	if err != nil {
-		return nil, networkid.PortalKey{}, unbridgeable(err)
+		return nil, networkid.PortalKey{}, unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Strs("state_types", roomStateTypes(joined))
+		})
 	}
 	if next.Type == "" {
 		// Reddit can send a new chat's members before its type.
@@ -191,7 +261,11 @@ func (r *RedditClient) roomState(ctx context.Context, roomID id.RoomID, joined *
 		return nil, networkid.PortalKey{}, unbridgeable(errMissingChatType)
 	} else if !isSupportedChatType(next.Type) {
 		r.rooms[roomID] = &RoomState{Type: next.Type}
-		return nil, networkid.PortalKey{}, unbridgeable(fmt.Errorf("%w %q", errUnsupportedChatType, next.Type))
+		return nil, networkid.PortalKey{}, unbridgeableWith(fmt.Errorf("%w %q", errUnsupportedChatType, next.Type), func(e *zerolog.Event) {
+			e.Str("chat_type", next.Type).
+				Strs("content_shape", roomChatTypeShape(joined)).
+				Strs("state_types", roomStateTypes(joined))
+		})
 	}
 	key := r.makePortalKey(roomID, isOneToOneChatType(next.Type))
 	if existing != nil && existing.PortalKey != key {
@@ -233,7 +307,14 @@ func (r *RedditClient) resolveRoomState(ctx context.Context, roomID id.RoomID, j
 			return nil, networkid.PortalKey{}, unbridgeable(err)
 		}
 	}
-	return r.roomState(ctx, roomID, snapshot)
+	state, key, err = r.roomState(ctx, roomID, snapshot)
+	if errors.Is(err, errMissingChatType) {
+		err = unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Strs("chat_type_shape", roomChatTypeShape(snapshot)).
+				Strs("state_types", roomStateTypes(snapshot))
+		})
+	}
+	return state, key, err
 }
 
 func (r *RedditClient) chatInfoFromState(state *RoomState) *bridgev2.ChatInfo {
