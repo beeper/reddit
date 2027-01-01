@@ -129,10 +129,11 @@ func (r *RedditClient) downloadRedditorAvatar(ctx context.Context, url string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		zerolog.Ctx(ctx).Debug().
-			Int("status_code", resp.StatusCode).
-			Str("url_shape", shape.URL(url)).
-			Msg("Reddit avatar download returned non-OK status")
+		if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+			e.Int("status_code", resp.StatusCode).
+				Str("url_shape", shape.URL(url)).
+				Msg("Reddit avatar download returned non-OK status")
+		}
 		return nil, fmt.Errorf("reddit avatar is unavailable (HTTP %d)", resp.StatusCode)
 	}
 	return readMediaBounded(resp.Body, 2*1024*1024)

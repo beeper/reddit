@@ -67,13 +67,15 @@ func (r *RedditClient) reactionImage(ctx context.Context, key string) (string, s
 	asset, known := redditchat.ReactionAssetByKey(key)
 	if !known {
 		// Preserve unknown future keys visibly, without fetching arbitrary URLs.
-		logEvt := zerolog.Ctx(ctx).Debug().Int("key_len", len(key))
-		if reactionAssetKeyPattern.MatchString(key) {
-			logEvt = logEvt.Str("reaction_key", key)
-		} else if strings.Contains(key, "://") {
-			logEvt = logEvt.Str("url_shape", shape.URL(key))
+		if logEvt := zerolog.Ctx(ctx).Debug(); logEvt.Enabled() {
+			logEvt = logEvt.Int("key_len", len(key))
+			if reactionAssetKeyPattern.MatchString(key) {
+				logEvt = logEvt.Str("reaction_key", key)
+			} else if strings.Contains(key, "://") {
+				logEvt = logEvt.Str("url_shape", shape.URL(key))
+			}
+			logEvt.Msg("Unrecognized Reddit reaction key")
 		}
-		logEvt.Msg("Unrecognized Reddit reaction key")
 		return key, "", nil
 	}
 	r.main.emojiMu.Lock()

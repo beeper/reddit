@@ -88,11 +88,12 @@ func (r *RedditClient) handleEphemeralEvents(ctx context.Context, key networkid.
 			continue
 		}
 		if evt.Type != event.EphemeralEventReceipt {
-			zerolog.Ctx(ctx).Debug().
-				Stringer("portal_key", key).
-				Stringer("event_type", evt.Type).
-				Strs("content_shape", eventContentShape(evt)).
-				Msg("Ignoring unhandled Reddit ephemeral event")
+			if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+				e.Stringer("portal_key", key).
+					Stringer("event_type", evt.Type).
+					Strs("content_shape", eventContentShape(evt)).
+					Msg("Ignoring unhandled Reddit ephemeral event")
+			}
 			continue
 		}
 		receipts, err := r.convertReadReceipts(key, evt)

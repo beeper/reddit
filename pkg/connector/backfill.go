@@ -107,12 +107,13 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 			// mutate bridgev2's mappings as a side effect of fetching a page.
 			if evt.Type != event.EventMessage && evt.Type != event.EventSticker {
 				if evt.Type != event.EventReaction && evt.Type != event.EventRedaction {
-					zerolog.Ctx(ctx).Debug().
-						Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
-						Stringer("event_id", evt.ID).
-						Stringer("event_type", evt.Type).
-						Strs("content_shape", eventContentShape(evt)).
-						Msg("Ignoring unhandled Reddit history event")
+					if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+						e.Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
+							Stringer("event_id", evt.ID).
+							Stringer("event_type", evt.Type).
+							Strs("content_shape", eventContentShape(evt)).
+							Msg("Ignoring unhandled Reddit history event")
+					}
 				}
 				continue
 			}
@@ -124,12 +125,13 @@ func (r *RedditClient) FetchMessages(ctx context.Context, params bridgev2.FetchM
 				continue
 			}
 			if evt.Content.AsMessage().RelatesTo.GetReplaceID() != "" {
-				zerolog.Ctx(ctx).Debug().
-					Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
-					Stringer("event_id", evt.ID).
-					Stringer("event_type", evt.Type).
-					Strs("content_shape", eventContentShape(evt)).
-					Msg("Ignoring unsupported Reddit history edit")
+				if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+					e.Stringer("room_id", portalIDToRoomID(params.Portal.ID)).
+						Stringer("event_id", evt.ID).
+						Stringer("event_type", evt.Type).
+						Strs("content_shape", eventContentShape(evt)).
+						Msg("Ignoring unsupported Reddit history edit")
+				}
 				continue
 			}
 			if params.ThreadRoot != "" && evt.Unsigned.RedactedBecause == nil && makeMessageID(evt.Content.AsMessage().RelatesTo.GetThreadParent()) != params.ThreadRoot {

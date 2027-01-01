@@ -58,9 +58,8 @@ func (r *RedditClient) convertMessage(ctx context.Context, portal *bridgev2.Port
 			partType = event.EventSticker
 			if key, ok := strings.CutPrefix(string(original.URL), redditStickerPrefix); ok {
 				content.Info.BridgedSticker = &event.BridgedSticker{Network: "reddit", ID: key, PackURL: stickerPackURL}
-			} else {
-				zerolog.Ctx(ctx).Debug().
-					Stringer("event_id", src.ID).
+			} else if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+				e.Stringer("event_id", src.ID).
 					Str("url_shape", shape.URL(string(original.URL))).
 					Strs("content_shape", eventContentShape(src)).
 					Msg("Unrecognized Reddit sticker URI format")

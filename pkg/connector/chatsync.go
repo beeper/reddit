@@ -316,15 +316,17 @@ func skipUnbridgeable(ctx context.Context, err error, roomID id.RoomID, evt *eve
 	if errors.Is(err, errKnownUnsupportedChatType) {
 		level = zerolog.DebugLevel
 	}
-	var eventID id.EventID
-	logEvt := zerolog.Ctx(ctx).WithLevel(level).Err(err).Stringer("room_id", roomID)
-	if evt != nil {
-		eventID = evt.ID
-		logEvt = logEvt.Stringer("event_id", eventID).Stringer("event_type", evt.Type).Strs("content_shape", eventContentShape(evt))
-	} else {
-		logEvt = logEvt.Stringer("event_id", eventID)
+	if logEvt := zerolog.Ctx(ctx).WithLevel(level); logEvt.Enabled() {
+		var eventID id.EventID
+		logEvt = logEvt.Err(err).Stringer("room_id", roomID)
+		if evt != nil {
+			eventID = evt.ID
+			logEvt = logEvt.Stringer("event_id", eventID).Stringer("event_type", evt.Type).Strs("content_shape", eventContentShape(evt))
+		} else {
+			logEvt = logEvt.Stringer("event_id", eventID)
+		}
+		applyUnbridgeableFields(logEvt, err).Msg("Skipping unbridgeable Reddit data")
 	}
-	applyUnbridgeableFields(logEvt, err).Msg("Skipping unbridgeable Reddit data")
 	return nil
 }
 
@@ -492,12 +494,13 @@ func (r *RedditClient) handleTimelineEvent(ctx context.Context, portalKey networ
 		// Membership, name, avatar changes etc. are picked up by the next
 		// ChatResync. Typing/receipts come through ephemeral events.
 		if evt.StateKey == nil {
-			zerolog.Ctx(ctx).Debug().
-				Stringer("room_id", portalIDToRoomID(portalKey.ID)).
-				Stringer("event_id", evt.ID).
-				Stringer("event_type", evt.Type).
-				Strs("content_shape", eventContentShape(evt)).
-				Msg("Ignoring unhandled Reddit timeline event")
+			if e := zerolog.Ctx(ctx).Debug(); e.Enabled() {
+				e.Stringer("room_id", portalIDToRoomID(portalKey.ID)).
+					Stringer("event_id", evt.ID).
+					Stringer("event_type", evt.Type).
+					Strs("content_shape", eventContentShape(evt)).
+					Msg("Ignoring unhandled Reddit timeline event")
+			}
 		}
 	}
 	return nil
