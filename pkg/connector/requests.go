@@ -34,6 +34,7 @@ func (r *RedditClient) fetchRoomSnapshots(ctx context.Context, snapshots *roomSn
 			return nil, err
 		}
 		snapshots.full = full
+		r.applyAccountData(full.AccountData.Events)
 	}
 	full := snapshots.full
 	state := &redditchat.SyncResponse{}

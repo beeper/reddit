@@ -237,6 +237,7 @@ func (r *RedditClient) runSync(ctx context.Context, done chan struct{}) {
 // Unbridgeable native data is skipped so it cannot hold the cursor forever.
 // Any other failure retries the whole batch.
 func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResponse, snapshots *roomSnapshots, incremental bool) error {
+	r.applyAccountData(resp.AccountData.Events)
 	unhidden, err := r.applyHiddenChatData(ctx, resp)
 	if err != nil {
 		return err
@@ -250,7 +251,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if r.meta.HiddenRooms[roomID] {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots), roomID, nil); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots, incremental), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -272,7 +273,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if len(peek.State.Events)+len(peek.Timeline.Events)+len(peek.Ephemeral.Events) == 0 {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots), roomID, nil); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots, incremental), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -413,11 +414,21 @@ func parseHiddenChat(evt *event.Event) (bool, error) {
 	return *content.Hidden, nil
 }
 
-func (r *RedditClient) handleRoomUpdate(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots) error {
+func (r *RedditClient) handleRoomUpdate(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots, incremental bool) error {
 	if joined == nil {
 		return unbridgeable(errors.New("reddit sync contains a null room"))
 	}
-	state, portalKey, err := r.resolveRoomState(ctx, roomID, joined, snapshots)
+	state, portalKey, err := r.roomState(ctx, roomID, joined)
+	if errors.Is(err, errMissingChatType) {
+		if !roomHasStateOrTimeline(joined) {
+			return nil
+		}
+		state, portalKey, err = r.resolveMissingRoomState(ctx, roomID, joined, snapshots, incremental && roomIsCreateOnly(joined))
+		if errors.Is(err, errDeferredRoomState) {
+			zerolog.Ctx(ctx).Debug().Stringer("room_id", roomID).Msg("Deferring newly created Reddit room without chat type")
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -443,12 +454,10 @@ func (r *RedditClient) handleInvitedRoom(ctx context.Context, roomID id.RoomID, 
 		return unbridgeable(err)
 	}
 	state, key, err := r.roomState(ctx, roomID, joined)
+	if errors.Is(err, errMissingChatType) {
+		state, key, err = r.resolveInvitedRoomState(ctx, roomID, invited, joined)
+	}
 	if err != nil {
-		if errors.Is(err, errMissingChatType) {
-			return unbridgeableWith(err, func(e *zerolog.Event) {
-				e.Strs("state_types", inviteStateTypes(invited))
-			})
-		}
 		return err
 	}
 	request := r.pendingRequestEvent(state, key)

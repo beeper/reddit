@@ -156,8 +156,9 @@ func (c *Client) Capabilities(ctx context.Context) (*mautrix.RespCapabilities, e
 // SyncResponse includes Reddit's preview rooms, where pending DM account data
 // (including Ignore) arrives. These are not joined rooms.
 type SyncResponse struct {
-	NextBatch string `json:"next_batch"`
-	Rooms     struct {
+	NextBatch   string                 `json:"next_batch"`
+	AccountData mautrix.SyncEventsList `json:"account_data"`
+	Rooms       struct {
 		mautrix.RespSyncRooms
 		Peek map[id.RoomID]*mautrix.SyncJoinedRoom `json:"peek"`
 	} `json:"rooms"`
@@ -176,6 +177,24 @@ func (c *Client) Sync(ctx context.Context, since string, timeoutMS int) (*SyncRe
 		MaxAttempts:  1, // The connector's sync loop owns native retries.
 	})
 	return &resp, err
+}
+
+func (c *Client) RoomState(ctx context.Context, roomID id.RoomID) ([]*event.Event, error) {
+	var resp struct {
+		State []*event.Event `json:"state"`
+	}
+	_, err := c.Matrix.MakeRequest(ctx, http.MethodGet, c.Matrix.BuildURLWithQuery(mautrix.ClientURLPath{"v3", "rooms", roomID, "events"}, map[string]string{
+		"include": "state",
+	}), nil, &resp)
+	return resp.State, err
+}
+
+func (c *Client) RoomMembers(ctx context.Context, roomID id.RoomID) ([]*event.Event, error) {
+	resp, err := c.Matrix.Members(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Chunk, nil
 }
 
 func (c *Client) JoinedRooms(ctx context.Context) (*mautrix.RespJoinedRooms, error) {
