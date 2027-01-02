@@ -66,7 +66,7 @@ func (r *RedditClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2
 		return permanentFailure(event.MessageStatusUnsupported, "reddit chats can't be deleted for everyone")
 	}
 	roomID := portalIDToRoomID(msg.Portal.ID)
-	state, key, err := r.resolveRoomState(ctx, roomID, &mautrix.SyncJoinedRoom{}, &roomSnapshots{})
+	state, key, err := r.resolveRoomState(ctx, roomID, &mautrix.SyncJoinedRoom{}, &roomSnapshots{}, "delete_chat")
 	if err != nil {
 		return wrapRedditError(err)
 	}

@@ -40,7 +40,7 @@ func (r *RedditClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2
 		return nil, bridgev2.ErrMembershipNotSupported
 	}
 	roomID := portalIDToRoomID(msg.Portal.ID)
-	state, key, err := r.resolveRoomState(ctx, roomID, &mautrix.SyncJoinedRoom{}, &roomSnapshots{})
+	state, key, err := r.resolveRoomState(ctx, roomID, &mautrix.SyncJoinedRoom{}, &roomSnapshots{}, "membership")
 	if err != nil {
 		return nil, wrapRedditError(err)
 	}

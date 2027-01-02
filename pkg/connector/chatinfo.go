@@ -14,7 +14,7 @@ import (
 // GetChatInfo uses saved native state, or fetches it when provisioning gets a
 // new room before the polling loop does. This read never advances the cursor.
 func (r *RedditClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	state, key, err := r.resolveRoomState(ctx, portalIDToRoomID(portal.ID), &mautrix.SyncJoinedRoom{}, &roomSnapshots{})
+	state, key, err := r.resolveRoomState(ctx, portalIDToRoomID(portal.ID), &mautrix.SyncJoinedRoom{}, &roomSnapshots{}, "chat_info")
 	if err != nil {
 		return nil, err
 	}

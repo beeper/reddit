@@ -250,7 +250,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if r.meta.HiddenRooms[roomID] {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots), roomID, nil); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, joined, snapshots, "join"), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -272,7 +272,7 @@ func (r *RedditClient) handleSync(ctx context.Context, resp *redditchat.SyncResp
 		if len(peek.State.Events)+len(peek.Timeline.Events)+len(peek.Ephemeral.Events) == 0 {
 			continue
 		}
-		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots), roomID, nil); err != nil {
+		if err = skipUnbridgeable(ctx, r.handleRoomUpdate(ctx, roomID, peek, snapshots, "peek"), roomID, nil); err != nil {
 			return err
 		}
 	}
@@ -413,11 +413,11 @@ func parseHiddenChat(evt *event.Event) (bool, error) {
 	return *content.Hidden, nil
 }
 
-func (r *RedditClient) handleRoomUpdate(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots) error {
+func (r *RedditClient) handleRoomUpdate(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots, source string) error {
 	if joined == nil {
 		return unbridgeable(errors.New("reddit sync contains a null room"))
 	}
-	state, portalKey, err := r.resolveRoomState(ctx, roomID, joined, snapshots)
+	state, portalKey, err := r.resolveRoomState(ctx, roomID, joined, snapshots, source)
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,9 @@ func (r *RedditClient) handleInvitedRoom(ctx context.Context, roomID id.RoomID, 
 	if err != nil {
 		if errors.Is(err, errMissingChatType) {
 			return unbridgeableWith(err, func(e *zerolog.Event) {
-				e.Strs("state_types", inviteStateTypes(invited))
+				e.Str("sync_bucket", "invite").
+					Strs("state_types", inviteStateTypes(invited)).
+					Strs("create_shape", roomStateEventContentShape(joined, event.StateCreate.Type))
 			})
 		}
 		return err
