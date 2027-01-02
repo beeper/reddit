@@ -382,10 +382,11 @@ func (r *RedditClient) setDirectRooms(content event.DirectChatsEventContent, ove
 	}
 	r.roomMu.Lock()
 	if overwrite || !r.directLoaded {
+		previousDirect := r.directRooms
 		r.directRooms = direct
 		r.directLoaded = true
 		for roomID, state := range r.rooms {
-			if state != nil && state.Type == missingChatTypeSentinel && direct[roomID] {
+			if state != nil && state.Type == missingChatTypeSentinel && previousDirect[roomID] != direct[roomID] {
 				preserved := *state
 				preserved.Type = ""
 				preserved.Members = maps.Clone(state.Members)
@@ -615,7 +616,7 @@ func (r *RedditClient) resolveMissingRoomState(ctx context.Context, roomID id.Ro
 		return nil, networkid.PortalKey{}, err
 	}
 	if len(stateEvents) == 0 {
-		return nil, networkid.PortalKey{}, errors.New("reddit room state response contained no state events")
+		return r.resolveFromSyncSnapshot(ctx, roomID, nil, joined, snapshots)
 	}
 	meta := inspectEventLists(stateEvents)
 	if meta.explicitType != "" && !isSupportedChatType(meta.explicitType) {
@@ -706,7 +707,9 @@ func (r *RedditClient) resolveInvitedRoomState(ctx context.Context, roomID id.Ro
 		return nil, networkid.PortalKey{}, err
 	}
 	if len(stateEvents) == 0 {
-		return nil, networkid.PortalKey{}, errors.New("reddit room state response contained no state events")
+		return nil, networkid.PortalKey{}, unbridgeableWith(errMissingChatType, func(e *zerolog.Event) {
+			e.Strs("state_types", inviteStateTypes(invited))
+		})
 	}
 	combined := prependStateEvents(stateEvents, joined)
 	return r.finalizeResolvedRoomState(ctx, roomID, combined, joined, false, false, false)
