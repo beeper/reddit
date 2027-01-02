@@ -37,10 +37,13 @@ type RoomMember struct {
 	Membership event.Membership `json:"membership"`
 }
 
+const missingChatTypeSentinel = "missing_chat_type"
+
 var (
 	errMissingChatType          = errors.New("reddit sync is missing chat type; refusing to guess a recipient")
 	errUnsupportedChatType      = errors.New("unsupported Reddit chat type")
 	errKnownUnsupportedChatType = errors.New("known unsupported Reddit chat type")
+	errDeferredRoomState        = errors.New("reddit room state is still initializing")
 )
 
 func isSupportedChatType(chatType string) bool {
@@ -60,10 +63,6 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 			next.Members = make(map[id.UserID]RoomMember)
 		}
 	}
-	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
-	if joined.StateAfter != nil {
-		lists = append(lists, joined.StateAfter.Events)
-	}
 	wrapStateErr := func(evt *event.Event, err error) error {
 		return unbridgeableWith(err, func(e *zerolog.Event) {
 			if evt.ID != "" {
@@ -72,7 +71,7 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 			e.Stringer("event_type", evt.Type).Strs("content_shape", eventContentShape(evt))
 		})
 	}
-	for _, list := range lists {
+	for _, list := range roomEventLists(joined) {
 		for _, evt := range list {
 			if evt == nil || evt.StateKey == nil {
 				continue
@@ -88,6 +87,9 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 				}
 				if err = json.Unmarshal(data, &content); err != nil {
 					return nil, wrapStateErr(evt, err)
+				}
+				if content.Type == "" {
+					continue
 				}
 				if next.Type != "" && next.Type != content.Type {
 					return nil, wrapStateErr(evt, errors.New("reddit chat type changed; portal migration required"))
@@ -144,15 +146,8 @@ func mergeRoomState(previous *RoomState, joined *mautrix.SyncJoinedRoom) (*RoomS
 	return next, nil
 }
 
-func roomStateTypes(joined *mautrix.SyncJoinedRoom) []string {
-	if joined == nil {
-		return nil
-	}
+func eventStateTypes(lists ...[]*event.Event) []string {
 	types := exmaps.Set[string]{}
-	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
-	if joined.StateAfter != nil {
-		lists = append(lists, joined.StateAfter.Events)
-	}
 	for _, list := range lists {
 		for _, evt := range list {
 			if evt != nil && evt.StateKey != nil && evt.Type.Type != "" {
@@ -166,20 +161,29 @@ func roomStateTypes(joined *mautrix.SyncJoinedRoom) []string {
 	return shape.Keys(types)
 }
 
+func roomEventLists(joined *mautrix.SyncJoinedRoom) [][]*event.Event {
+	if joined == nil {
+		return nil
+	}
+	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
+	if joined.StateAfter != nil {
+		lists = append(lists, joined.StateAfter.Events)
+	}
+	return lists
+}
+
+func roomStateTypes(joined *mautrix.SyncJoinedRoom) []string {
+	if joined == nil {
+		return nil
+	}
+	return eventStateTypes(roomEventLists(joined)...)
+}
+
 func inviteStateTypes(invited *mautrix.SyncInvitedRoom) []string {
 	if invited == nil {
 		return nil
 	}
-	types := exmaps.Set[string]{}
-	for _, evt := range invited.State.Events {
-		if evt != nil && evt.StateKey != nil && evt.Type.Type != "" {
-			types.Add(evt.Type.Type)
-		}
-	}
-	if len(types) == 0 {
-		return nil
-	}
-	return shape.Keys(types)
+	return eventStateTypes(invited.State.Events)
 }
 
 func roomChatTypeShape(joined *mautrix.SyncJoinedRoom) []string {
@@ -187,11 +191,7 @@ func roomChatTypeShape(joined *mautrix.SyncJoinedRoom) []string {
 		return nil
 	}
 	var latest *event.Event
-	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
-	if joined.StateAfter != nil {
-		lists = append(lists, joined.StateAfter.Events)
-	}
-	for _, list := range lists {
+	for _, list := range roomEventLists(joined) {
 		for _, evt := range list {
 			if evt != nil && evt.StateKey != nil && evt.Type.Type == "com.reddit.chat.type" {
 				latest = evt
@@ -202,11 +202,7 @@ func roomChatTypeShape(joined *mautrix.SyncJoinedRoom) []string {
 }
 
 func chatTypeChanged(current string, joined *mautrix.SyncJoinedRoom) bool {
-	lists := [][]*event.Event{joined.State.Events, joined.Timeline.Events}
-	if joined.StateAfter != nil {
-		lists = append(lists, joined.StateAfter.Events)
-	}
-	for _, list := range lists {
+	for _, list := range roomEventLists(joined) {
 		for _, evt := range list {
 			if evt == nil || evt.StateKey == nil || evt.Type.Type != "com.reddit.chat.type" {
 				continue
@@ -218,12 +214,309 @@ func chatTypeChanged(current string, joined *mautrix.SyncJoinedRoom) bool {
 			var content struct {
 				Type string `json:"type"`
 			}
-			if json.Unmarshal(data, &content) == nil && content.Type != current {
+			if json.Unmarshal(data, &content) == nil && content.Type != "" && content.Type != current {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func hasPartialRoomState(state *RoomState) bool {
+	return len(state.Members) > 0 || state.Name != nil || state.Topic != nil || state.PowerLevels != nil || state.JoinedCount != nil || state.InvitedCount != nil
+}
+
+func roomHasStateOrTimeline(joined *mautrix.SyncJoinedRoom) bool {
+	return len(joined.State.Events) > 0 || len(joined.Timeline.Events) > 0 ||
+		(joined.StateAfter != nil && len(joined.StateAfter.Events) > 0)
+}
+
+func roomIsCreateOnly(joined *mautrix.SyncJoinedRoom) bool {
+	if joined == nil {
+		return false
+	}
+	for _, evt := range joined.Timeline.Events {
+		if evt != nil && evt.StateKey == nil {
+			return false
+		}
+	}
+	for _, list := range roomEventLists(joined) {
+		for _, evt := range list {
+			if evt != nil && evt.StateKey != nil && evt.Type.Type == event.StateCreate.Type {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonEmptyContent(evt *event.Event) bool {
+	if evt == nil || evt.Unsigned.RedactedBecause != nil {
+		return false
+	}
+	data, err := json.Marshal(&evt.Content)
+	if err != nil {
+		return false
+	}
+	var fields map[string]any
+	return json.Unmarshal(data, &fields) == nil && len(fields) > 0
+}
+
+type roomStateInspection struct {
+	explicitType      string
+	chatTypeEvent     *event.Event
+	hasChannel        bool
+	hasSubreddit      bool
+	joinRule          string
+	historyVisibility string
+	createEvent       *event.Event
+	hasDirectMember   bool
+}
+
+func (i roomStateInspection) unsupportedInferredType() string {
+	if i.hasChannel || (i.joinRule != "" && i.joinRule != string(event.JoinRuleInvite)) {
+		return "community"
+	}
+	if i.hasSubreddit {
+		return "reddit_modmail"
+	}
+	return ""
+}
+
+func inspectEventLists(lists ...[]*event.Event) roomStateInspection {
+	var out roomStateInspection
+	for _, list := range lists {
+		for _, evt := range list {
+			if evt == nil || evt.StateKey == nil {
+				continue
+			}
+			switch evt.Type.Type {
+			case "com.reddit.chat.type":
+				out.chatTypeEvent = evt
+				if data, err := json.Marshal(&evt.Content); err == nil {
+					var content struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(data, &content) == nil && content.Type != "" {
+						out.explicitType = content.Type
+					}
+				}
+			case "com.reddit.channel":
+				if hasNonEmptyContent(evt) {
+					out.hasChannel = true
+				}
+			case "com.reddit.subreddit":
+				if hasNonEmptyContent(evt) {
+					out.hasSubreddit = true
+				}
+			case event.StateJoinRules.Type:
+				if data, err := json.Marshal(&evt.Content); err == nil {
+					var content event.JoinRulesEventContent
+					if json.Unmarshal(data, &content) == nil {
+						out.joinRule = string(content.JoinRule)
+					}
+				}
+			case event.StateHistoryVisibility.Type:
+				if data, err := json.Marshal(&evt.Content); err == nil {
+					var content event.HistoryVisibilityEventContent
+					if json.Unmarshal(data, &content) == nil {
+						out.historyVisibility = string(content.HistoryVisibility)
+					}
+				}
+			case event.StateCreate.Type:
+				out.createEvent = evt
+			case event.StateMember.Type:
+				if data, err := json.Marshal(&evt.Content); err == nil {
+					var content event.MemberEventContent
+					if json.Unmarshal(data, &content) == nil && content.IsDirect {
+						out.hasDirectMember = true
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (r *RedditClient) applyAccountData(events []*event.Event) {
+	for _, evt := range events {
+		if evt == nil || evt.Type.Type != event.AccountDataDirectChats.Type {
+			continue
+		}
+		data, err := json.Marshal(&evt.Content)
+		if err != nil {
+			continue
+		}
+		var content event.DirectChatsEventContent
+		if err = json.Unmarshal(data, &content); err != nil {
+			continue
+		}
+		r.setDirectRooms(content, true)
+	}
+}
+
+func roomClassificationStateChanged(joined *mautrix.SyncJoinedRoom) bool {
+	for _, list := range roomEventLists(joined) {
+		for _, evt := range list {
+			if evt == nil || evt.StateKey == nil {
+				continue
+			}
+			switch evt.Type.Type {
+			case "com.reddit.chat.type", "com.reddit.channel", "com.reddit.subreddit",
+				event.StateMember.Type, event.StateRoomName.Type, event.StateJoinRules.Type:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *RedditClient) setDirectRooms(content event.DirectChatsEventContent, overwrite bool) {
+	direct := make(map[id.RoomID]bool)
+	for _, rooms := range content {
+		for _, roomID := range rooms {
+			if roomID != "" {
+				direct[roomID] = true
+			}
+		}
+	}
+	r.roomMu.Lock()
+	if overwrite || !r.directLoaded {
+		r.directRooms = direct
+		r.directLoaded = true
+		for roomID, state := range r.rooms {
+			if state != nil && state.Type == missingChatTypeSentinel && direct[roomID] {
+				preserved := *state
+				preserved.Type = ""
+				preserved.Members = maps.Clone(state.Members)
+				r.rooms[roomID] = &preserved
+			}
+		}
+	}
+	r.roomMu.Unlock()
+}
+
+func (r *RedditClient) isDirectRoom(ctx context.Context, roomID id.RoomID) (isDirect, known bool, err error) {
+	r.roomMu.RLock()
+	loaded := r.directLoaded
+	isDirect = r.directRooms[roomID]
+	r.roomMu.RUnlock()
+	if loaded {
+		return isDirect, true, nil
+	}
+	var content event.DirectChatsEventContent
+	err = r.matrix().GetAccountData(ctx, event.AccountDataDirectChats.Type, &content)
+	if err != nil {
+		if errors.Is(err, mautrix.MNotFound) {
+			r.setDirectRooms(nil, false)
+			return false, true, nil
+		}
+		if isPermanentHTTPError(err) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	r.setDirectRooms(content, false)
+	r.roomMu.RLock()
+	isDirect = r.directRooms[roomID]
+	r.roomMu.RUnlock()
+	return isDirect, true, nil
+}
+
+func (r *RedditClient) cacheUnsupportedRoom(roomID id.RoomID, chatType string, merged *RoomState) {
+	r.roomMu.Lock()
+	defer r.roomMu.Unlock()
+	if r.rooms == nil {
+		r.rooms = make(map[id.RoomID]*RoomState)
+	}
+	if prev := r.rooms[roomID]; prev != nil && isSupportedChatType(prev.Type) {
+		return
+	}
+	if chatType == missingChatTypeSentinel {
+		cached := &RoomState{Type: chatType, Members: make(map[id.UserID]RoomMember)}
+		src := merged
+		if src == nil || !hasPartialRoomState(src) {
+			src = r.rooms[roomID]
+		}
+		if src != nil {
+			*cached = *src
+			cached.Type = chatType
+			cached.Members = maps.Clone(src.Members)
+			if cached.Members == nil {
+				cached.Members = make(map[id.UserID]RoomMember)
+			}
+		}
+		r.rooms[roomID] = cached
+		return
+	}
+	r.rooms[roomID] = &RoomState{Type: chatType}
+}
+
+func (r *RedditClient) commitResolvedRoomState(ctx context.Context, roomID id.RoomID, state *RoomState) (*RoomState, networkid.PortalKey, error) {
+	r.roomMu.Lock()
+	defer r.roomMu.Unlock()
+	if r.rooms == nil {
+		r.rooms = make(map[id.RoomID]*RoomState)
+	}
+	existing, err := r.savedRoomPortal(ctx, roomID)
+	if err != nil {
+		return nil, networkid.PortalKey{}, err
+	}
+	if prev := r.rooms[roomID]; prev != nil && isSupportedChatType(prev.Type) {
+		key := r.makePortalKey(roomID, isOneToOneChatType(prev.Type))
+		if existing != nil && existing.PortalKey != key {
+			return nil, key, unbridgeable(errors.New("saved portal ownership does not match Reddit chat type"))
+		}
+		return prev, key, nil
+	}
+	key := r.makePortalKey(roomID, isOneToOneChatType(state.Type))
+	if existing != nil && existing.PortalKey != key {
+		return nil, key, unbridgeable(errors.New("saved portal ownership does not match Reddit chat type"))
+	}
+	r.rooms[roomID] = state
+	return state, key, nil
+}
+
+func (r *RedditClient) isOneToOneMembership(members map[id.UserID]RoomMember) bool {
+	if len(members) != 2 {
+		return false
+	}
+	_, hasSelf := members[userIDToMatrix(r.userID, "")]
+	return hasSelf
+}
+
+func countMemberships(members map[id.UserID]RoomMember) (joinedCount, invitedCount int) {
+	for _, member := range members {
+		if member.Membership == event.MembershipJoin {
+			joinedCount++
+		} else if member.Membership == event.MembershipInvite {
+			invitedCount++
+		}
+	}
+	return joinedCount, invitedCount
+}
+
+func combineRoomStateAndMembers(stateEvents, memberEvents []*event.Event) []*event.Event {
+	combined := make([]*event.Event, 0, len(stateEvents)+len(memberEvents))
+	for _, evt := range stateEvents {
+		if evt == nil {
+			continue
+		}
+		if len(memberEvents) > 0 && evt.StateKey != nil && evt.Type.Type == event.StateMember.Type {
+			continue
+		}
+		combined = append(combined, evt)
+	}
+	combined = append(combined, memberEvents...)
+	return combined
+}
+
+func prependStateEvents(stateEvents []*event.Event, room *mautrix.SyncJoinedRoom) *mautrix.SyncJoinedRoom {
+	copied := *room
+	copied.State.Events = make([]*event.Event, 0, len(stateEvents)+len(room.State.Events))
+	copied.State.Events = append(copied.State.Events, stateEvents...)
+	copied.State.Events = append(copied.State.Events, room.State.Events...)
+	return &copied
 }
 
 func (r *RedditClient) roomState(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom) (*RoomState, networkid.PortalKey, error) {
@@ -234,11 +527,22 @@ func (r *RedditClient) roomState(ctx context.Context, roomID id.RoomID, joined *
 	}
 	previous := r.rooms[roomID]
 	if previous != nil && previous.Type != "" && !isSupportedChatType(previous.Type) {
-		if !chatTypeChanged(previous.Type, joined) {
-			return nil, networkid.PortalKey{}, unbridgeable(errKnownUnsupportedChatType)
+		if previous.Type == missingChatTypeSentinel {
+			if !roomClassificationStateChanged(joined) {
+				return nil, networkid.PortalKey{}, unbridgeable(errKnownUnsupportedChatType)
+			}
+			preserved := *previous
+			preserved.Type = ""
+			preserved.Members = maps.Clone(previous.Members)
+			previous = &preserved
+			delete(r.rooms, roomID)
+		} else {
+			if !chatTypeChanged(previous.Type, joined) {
+				return nil, networkid.PortalKey{}, unbridgeable(errKnownUnsupportedChatType)
+			}
+			previous = nil
+			delete(r.rooms, roomID)
 		}
-		delete(r.rooms, roomID)
-		previous = nil
 	}
 	existing, err := r.savedRoomPortal(ctx, roomID)
 	if err != nil {
@@ -257,7 +561,9 @@ func (r *RedditClient) roomState(ctx context.Context, roomID id.RoomID, joined *
 	}
 	if next.Type == "" {
 		// Reddit can send a new chat's members before its type.
-		r.rooms[roomID] = next
+		if hasPartialRoomState(next) {
+			r.rooms[roomID] = next
+		}
 		return nil, networkid.PortalKey{}, unbridgeable(errMissingChatType)
 	} else if !isSupportedChatType(next.Type) {
 		r.rooms[roomID] = &RoomState{Type: next.Type}
@@ -295,26 +601,194 @@ func (r *RedditClient) resolveRoomState(ctx context.Context, roomID id.RoomID, j
 	if !errors.Is(err, errMissingChatType) {
 		return state, key, err
 	}
+	return r.resolveMissingRoomState(ctx, roomID, joined, snapshots, false)
+}
+
+func (r *RedditClient) resolveMissingRoomState(ctx context.Context, roomID id.RoomID, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots, deferCreateOnly bool) (*RoomState, networkid.PortalKey, error) {
+	stateEvents, err := r.remote().RoomState(ctx, roomID)
+	if err != nil {
+		if isPermanentHTTPError(err) {
+			return nil, networkid.PortalKey{}, unbridgeableWith(err, func(e *zerolog.Event) {
+				withHTTPErrorShape(e, err)
+			})
+		}
+		return nil, networkid.PortalKey{}, err
+	}
+	if len(stateEvents) == 0 {
+		return nil, networkid.PortalKey{}, errors.New("reddit room state response contained no state events")
+	}
+	meta := inspectEventLists(stateEvents)
+	if meta.explicitType != "" && !isSupportedChatType(meta.explicitType) {
+		r.cacheUnsupportedRoom(roomID, meta.explicitType, nil)
+		return nil, networkid.PortalKey{}, unbridgeableWith(fmt.Errorf("%w %q", errUnsupportedChatType, meta.explicitType), func(e *zerolog.Event) {
+			e.Str("chat_type", meta.explicitType).
+				Strs("content_shape", eventContentShape(meta.chatTypeEvent)).
+				Strs("state_types", eventStateTypes(stateEvents))
+		})
+	}
+	if meta.explicitType == "" {
+		if unsupported := meta.unsupportedInferredType(); unsupported != "" {
+			r.cacheUnsupportedRoom(roomID, unsupported, nil)
+			return nil, networkid.PortalKey{}, unbridgeableWith(fmt.Errorf("%w %q", errUnsupportedChatType, unsupported), func(e *zerolog.Event) {
+				e.Str("chat_type", unsupported)
+				if meta.joinRule != "" {
+					e.Str("join_rule", meta.joinRule)
+				}
+				e.Strs("state_types", eventStateTypes(stateEvents))
+			})
+		}
+		if deferCreateOnly {
+			return nil, networkid.PortalKey{}, errDeferredRoomState
+		}
+	}
+	memberEvents, err := r.remote().RoomMembers(ctx, roomID)
+	if err != nil {
+		if errors.Is(err, mautrix.MForbidden) {
+			return r.resolveFromSyncSnapshot(ctx, roomID, stateEvents, joined, snapshots)
+		}
+		if isPermanentHTTPError(err) {
+			return nil, networkid.PortalKey{}, unbridgeableWith(err, func(e *zerolog.Event) {
+				withHTTPErrorShape(e, err)
+			})
+		}
+		return nil, networkid.PortalKey{}, err
+	}
+	snapshot := &mautrix.SyncJoinedRoom{
+		State: mautrix.SyncEventsList{Events: combineRoomStateAndMembers(stateEvents, memberEvents)},
+	}
+	return r.finalizeResolvedRoomState(ctx, roomID, snapshot, joined, len(memberEvents) > 0, meta.hasDirectMember, true)
+}
+
+func (r *RedditClient) resolveFromSyncSnapshot(ctx context.Context, roomID id.RoomID, stateEvents []*event.Event, joined *mautrix.SyncJoinedRoom, snapshots *roomSnapshots) (*RoomState, networkid.PortalKey, error) {
 	full, err := r.fetchRoomSnapshots(ctx, snapshots, []id.RoomID{roomID})
 	if err != nil {
 		return nil, networkid.PortalKey{}, err
 	}
-	snapshot := full.Rooms.Join[roomID]
-	if snapshot == nil && full.Rooms.Invite[roomID] == nil {
-		return nil, networkid.PortalKey{}, unbridgeable(errors.New("reddit did not return the requested conversation state"))
-	} else if snapshot == nil {
-		if snapshot, err = r.inviteSnapshot(full.Rooms.Invite[roomID]); err != nil {
+	var snapshot *mautrix.SyncJoinedRoom
+	allowGroupFallback := false
+	if full.Rooms.Join[roomID] != nil {
+		snapshot = prependStateEvents(stateEvents, full.Rooms.Join[roomID])
+		allowGroupFallback = true
+	} else if full.Rooms.Invite[roomID] != nil {
+		invited := &mautrix.SyncInvitedRoom{
+			State: mautrix.SyncEventsList{
+				Events: make([]*event.Event, 0, len(stateEvents)+len(full.Rooms.Invite[roomID].State.Events)),
+			},
+		}
+		invited.State.Events = append(invited.State.Events, stateEvents...)
+		invited.State.Events = append(invited.State.Events, full.Rooms.Invite[roomID].State.Events...)
+		snapshot, err = r.inviteSnapshot(invited)
+		if err != nil {
 			return nil, networkid.PortalKey{}, unbridgeable(err)
 		}
-	}
-	state, key, err = r.roomState(ctx, roomID, snapshot)
-	if errors.Is(err, errMissingChatType) {
-		err = unbridgeableWith(err, func(e *zerolog.Event) {
-			e.Strs("chat_type_shape", roomChatTypeShape(snapshot)).
-				Strs("state_types", roomStateTypes(snapshot))
+		if peek := full.Rooms.Peek[roomID]; peek != nil && snapshot.Summary.JoinedMemberCount == nil {
+			snapshot.Summary = peek.Summary
+		}
+	} else if full.Rooms.Peek[roomID] != nil {
+		snapshot = prependStateEvents(stateEvents, full.Rooms.Peek[roomID])
+	} else {
+		return nil, networkid.PortalKey{}, unbridgeableWith(errors.New("reddit did not return the requested conversation state"), func(e *zerolog.Event) {
+			e.Strs("state_types", eventStateTypes(stateEvents))
 		})
 	}
-	return state, key, err
+	return r.finalizeResolvedRoomState(ctx, roomID, snapshot, joined, false, false, allowGroupFallback)
+}
+
+func (r *RedditClient) resolveInvitedRoomState(ctx context.Context, roomID id.RoomID, invited *mautrix.SyncInvitedRoom, joined *mautrix.SyncJoinedRoom) (*RoomState, networkid.PortalKey, error) {
+	stateEvents, err := r.remote().RoomState(ctx, roomID)
+	if err != nil {
+		if isPermanentHTTPError(err) {
+			return nil, networkid.PortalKey{}, unbridgeableWith(err, func(e *zerolog.Event) {
+				withHTTPErrorShape(e, err)
+				e.Strs("state_types", inviteStateTypes(invited))
+			})
+		}
+		return nil, networkid.PortalKey{}, err
+	}
+	if len(stateEvents) == 0 {
+		return nil, networkid.PortalKey{}, errors.New("reddit room state response contained no state events")
+	}
+	combined := prependStateEvents(stateEvents, joined)
+	return r.finalizeResolvedRoomState(ctx, roomID, combined, joined, false, false, false)
+}
+
+func (r *RedditClient) finalizeResolvedRoomState(ctx context.Context, roomID id.RoomID, snapshot *mautrix.SyncJoinedRoom, triggering *mautrix.SyncJoinedRoom, fromMembers, hadDirectStateMember, allowGroupFallback bool) (*RoomState, networkid.PortalKey, error) {
+	merged, err := mergeRoomState(nil, snapshot)
+	if err != nil {
+		return nil, networkid.PortalKey{}, unbridgeableWith(err, func(e *zerolog.Event) {
+			e.Strs("state_types", roomStateTypes(snapshot))
+		})
+	}
+	if fromMembers {
+		joinedCount, invitedCount := countMemberships(merged.Members)
+		merged.JoinedCount = &joinedCount
+		merged.InvitedCount = &invitedCount
+	}
+	if merged.Type != "" {
+		if !isSupportedChatType(merged.Type) {
+			r.cacheUnsupportedRoom(roomID, merged.Type, nil)
+			return nil, networkid.PortalKey{}, unbridgeableWith(fmt.Errorf("%w %q", errUnsupportedChatType, merged.Type), func(e *zerolog.Event) {
+				e.Str("chat_type", merged.Type).
+					Strs("content_shape", roomChatTypeShape(snapshot)).
+					Strs("state_types", roomStateTypes(snapshot))
+			})
+		}
+		return r.commitResolvedRoomState(ctx, roomID, merged)
+	}
+	meta := inspectEventLists(roomEventLists(snapshot)...)
+	if unsupported := meta.unsupportedInferredType(); unsupported != "" {
+		r.cacheUnsupportedRoom(roomID, unsupported, nil)
+		return nil, networkid.PortalKey{}, unbridgeableWith(fmt.Errorf("%w %q", errUnsupportedChatType, unsupported), func(e *zerolog.Event) {
+			e.Str("chat_type", unsupported)
+			if meta.joinRule != "" {
+				e.Str("join_rule", meta.joinRule)
+			}
+			e.Strs("state_types", roomStateTypes(snapshot))
+		})
+	}
+	isDirect := meta.hasDirectMember || hadDirectStateMember
+	if !isDirect && triggering != nil {
+		isDirect = inspectEventLists(roomEventLists(triggering)...).hasDirectMember
+	}
+	hasName := merged.Name != nil && *merged.Name != ""
+	activeMembers := len(merged.Members)
+	directKnown := isDirect
+	if meta.joinRule == "" || meta.joinRule == string(event.JoinRuleInvite) {
+		if !isDirect {
+			inDirect, known, err := r.isDirectRoom(ctx, roomID)
+			if err != nil {
+				return nil, networkid.PortalKey{}, err
+			}
+			isDirect, directKnown = inDirect, known
+		}
+		if isDirect && !hasName && r.isOneToOneMembership(merged.Members) {
+			merged.Type = "direct"
+			return r.commitResolvedRoomState(ctx, roomID, merged)
+		}
+		if meta.joinRule == string(event.JoinRuleInvite) && allowGroupFallback && directKnown && !isDirect && activeMembers >= 2 && (hasName || activeMembers >= 3) {
+			merged.Type = "private_group"
+			return r.commitResolvedRoomState(ctx, roomID, merged)
+		}
+	}
+	if meta.createEvent != nil && directKnown && allowGroupFallback {
+		r.cacheUnsupportedRoom(roomID, missingChatTypeSentinel, merged)
+	}
+	return nil, networkid.PortalKey{}, unbridgeableWith(errMissingChatType, func(e *zerolog.Event) {
+		e.Strs("chat_type_shape", roomChatTypeShape(snapshot)).
+			Strs("state_types", roomStateTypes(snapshot)).
+			Int("member_count", activeMembers).
+			Bool("has_name", hasName).
+			Bool("is_direct", isDirect)
+		if meta.joinRule != "" {
+			e.Str("join_rule", meta.joinRule)
+		}
+		if meta.historyVisibility != "" {
+			e.Str("history_visibility", meta.historyVisibility)
+		}
+		if createShape := eventContentShape(meta.createEvent); len(createShape) > 0 {
+			e.Strs("create_shape", createShape)
+		}
+	})
 }
 
 func (r *RedditClient) chatInfoFromState(state *RoomState) *bridgev2.ChatInfo {

@@ -44,9 +44,11 @@ type RedditClient struct {
 
 	authRejected atomic.Bool
 
-	saveMu sync.Mutex
-	roomMu sync.RWMutex
-	rooms  map[id.RoomID]*RoomState
+	saveMu       sync.Mutex
+	roomMu       sync.RWMutex
+	rooms        map[id.RoomID]*RoomState
+	directRooms  map[id.RoomID]bool
+	directLoaded bool
 
 	// blockNetMu serializes block-list requests so a refresh snapshot cannot
 	// overwrite a newer mutation. blockMu guards only blockedUsers and is never
